@@ -7,6 +7,7 @@ publish = false
 
 [dependencies]
 scrapdeck-capture = { path = "capture" }
+scrapdeck-core = { path = "core" }
 anyhow = "1"
 async-channel = "2"
 chrono = { version = "0.4", features = ["serde"] }
@@ -15,9 +16,7 @@ gpui = { package = "gpui-pre", version = "=0.3.15", default-features = false }
 gpui_platform = { package = "gpui-pre-platform", version = "=0.3.15", default-features = false, features = ["font-kit", "wayland", "x11"] }
 gpui-component = "=0.12.0"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
-mime_guess = "2"
 open = "5"
-rusqlite = { version = "=0.43.0", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tempfile = "3"
@@ -37,5 +36,5 @@ lto = "thin"
 strip = true
 
 [workspace]
-members = ["capture"]
+members = ["capture", "core"]
 resolver = "3"

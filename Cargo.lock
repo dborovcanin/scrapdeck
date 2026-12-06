@@ -5646,10 +5646,9 @@ dependencies = [
  "gpui-pre",
  "gpui-pre-platform",
  "image",
- "mime_guess",
  "open",
- "rusqlite",
  "scrapdeck-capture",
+ "scrapdeck-core",
  "serde",
  "serde_json",
  "tempfile",
@@ -5671,6 +5670,21 @@ dependencies = [
  "tempfile",
  "url",
  "x11rb",
+]
+
+[[package]]
+name = "scrapdeck-core"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "image",
+ "mime_guess",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "uuid",
 ]
 
 [[package]]

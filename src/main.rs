@@ -1,11 +1,11 @@
 mod chat;
-mod store;
 mod theme;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 mod tray;
 mod ui;
 
 use anyhow::{Context, Result};
+use scrapdeck_core::store;
 use gpui::*;
 use std::{cell::RefCell, fs::OpenOptions, path::PathBuf, rc::Rc};
 
