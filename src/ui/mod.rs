@@ -3,6 +3,7 @@ mod diagram;
 
 #[cfg(target_os = "linux")]
 mod history;
+mod search;
 
 use crate::{
     store::{self, BlockLink, Card, Content, Event, MAX_ZOOM, MIN_ZOOM, Space, Store, Timestamp},
@@ -40,16 +41,17 @@ actions!(
         Submit,
         Dismiss,
         OpenHistory,
+        OpenSearch,
         TogglePan,
         FitCanvas
     ]
 );
 
 pub fn bind_keys(cx: &mut App) {
-    let (paste, force_paste, compose, submit) = if cfg!(target_os = "macos") {
-        ("cmd-v", "cmd-shift-v", "cmd-n", "cmd-enter")
+    let (paste, force_paste, compose, submit, find) = if cfg!(target_os = "macos") {
+        ("cmd-v", "cmd-shift-v", "cmd-n", "cmd-enter", "cmd-k")
     } else {
-        ("ctrl-v", "ctrl-shift-v", "ctrl-n", "ctrl-enter")
+        ("ctrl-v", "ctrl-shift-v", "ctrl-n", "ctrl-enter", "ctrl-k")
     };
     #[cfg(target_os = "linux")]
     cx.bind_keys([KeyBinding::new(
@@ -63,6 +65,8 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(paste, CaptureClipboard, Some("ScrapdeckCanvas")),
         KeyBinding::new(force_paste, CaptureClipboard, Some("Scrapdeck")),
         KeyBinding::new(compose, Compose, Some("Scrapdeck")),
+        KeyBinding::new(find, OpenSearch, Some("Scrapdeck")),
+        KeyBinding::new("/", OpenSearch, Some("ScrapdeckCanvas")),
         KeyBinding::new(submit, Submit, Some("Scrapdeck")),
         KeyBinding::new("escape", Dismiss, Some("Scrapdeck")),
     ]);
@@ -272,6 +276,7 @@ pub struct Workspace {
     chat_open: bool,
     #[cfg(target_os = "linux")]
     history: history::HistoryView,
+    search: search::SearchView,
     note: Entity<TextareaState>,
     name: Entity<InputState>,
     annotation: Entity<TextareaState>,
@@ -360,6 +365,7 @@ impl Workspace {
             chat_open: false,
             #[cfg(target_os = "linux")]
             history: history::HistoryView::new(window, cx),
+            search: search::SearchView::new(window, cx),
             note: cx
                 .new(|cx| TextareaState::new(window, cx).placeholder("Write or paste a thought…")),
             name: cx.new(|cx| InputState::new(window, cx).placeholder("Space name")),
@@ -2345,9 +2351,11 @@ impl Render for Workspace {
                 this.finish_drag(moving, window, cx);
             }))
             .key_context("Scrapdeck")
+            .relative()
             .size_full()
             .flex()
             .bg(colors.background)
+            .on_action(cx.listener(|this, _: &OpenSearch, window, cx| this.open_search(window, cx)))
             .text_color(colors.foreground)
             .on_action(cx.listener(|this, _: &CaptureClipboard, window, cx| this.paste(window, cx)))
             .on_action(
@@ -2394,6 +2402,21 @@ impl Render for Workspace {
                                     .text_lg()
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child("Scrapdeck"),
+                            ),
+                    )
+                    .child(
+                        button(cx, "open-search", "Search", false)
+                            .flex()
+                            .justify_between()
+                            .child(div().text_xs().text_color(colors.muted_foreground).child(
+                                if cfg!(target_os = "macos") {
+                                    "⌘K"
+                                } else {
+                                    "Ctrl K"
+                                },
+                            ))
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.open_search(window, cx)),
                             ),
                     )
                     .when(cfg!(target_os = "linux"), |sidebar| {
@@ -2601,6 +2624,7 @@ impl Render for Workspace {
                             )),
                     ),
             )
+            .when(self.search.open, |root| root.child(self.render_search(cx)))
             .into_any_element()
     }
 }
