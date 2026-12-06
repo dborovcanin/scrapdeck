@@ -11,6 +11,9 @@ use std::{
 };
 use uuid::Uuid;
 
+pub const MIN_ZOOM: f32 = 0.5;
+pub const MAX_ZOOM: f32 = 2.0;
+
 pub type Timestamp = DateTime<Utc>;
 
 #[derive(Clone)]
@@ -20,6 +23,7 @@ pub struct Space {
     pub cards: Vec<Card>,
     pub links: Vec<BlockLink>,
     pub last_deleted: Option<Uuid>,
+    pub zoom: f32,
 }
 
 #[derive(Clone)]
@@ -285,6 +289,7 @@ impl Store {
                 cards,
                 links: read_links(&db, &id)?,
                 last_deleted: latest_deleted(&db, &id)?,
+                zoom: space_zoom(&db, &id)?,
             });
         }
         Ok(result)
@@ -302,6 +307,7 @@ impl Store {
             cards: Vec::new(),
             links: Vec::new(),
             last_deleted: None,
+            zoom: 1.,
         })
     }
 
@@ -321,6 +327,10 @@ impl Store {
         anyhow::ensure!(spaces > 1, "Keep at least one space.");
         let id = id.to_string();
         tx.execute("DELETE FROM events WHERE space = ?1", [&id])?;
+        tx.execute(
+            "DELETE FROM preferences WHERE name = ?1",
+            [format!("zoom:{id}")],
+        )?;
         tx.execute("DELETE FROM cards WHERE space = ?1", [&id])?;
         let changed = tx.execute("DELETE FROM spaces WHERE id = ?1", [&id])?;
         anyhow::ensure!(changed == 1, "Space no longer exists.");
@@ -352,6 +362,19 @@ impl Store {
             "INSERT INTO preferences VALUES ('active_space', ?1)
              ON CONFLICT(name) DO UPDATE SET value = excluded.value",
             [id.to_string()],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_zoom(&self, space: Uuid, zoom: f32) -> Result<()> {
+        anyhow::ensure!(
+            (MIN_ZOOM..=MAX_ZOOM).contains(&zoom),
+            "Zoom is out of range."
+        );
+        self.db.lock().unwrap().execute(
+            "INSERT INTO preferences (name, value) VALUES (?1, ?2)
+             ON CONFLICT(name) DO UPDATE SET value = excluded.value",
+            params![format!("zoom:{space}"), zoom.to_string()],
         )?;
         Ok(())
     }
@@ -642,6 +665,20 @@ fn read_links(db: &Connection, space: &str) -> Result<Vec<BlockLink>> {
     Ok(links)
 }
 
+fn space_zoom(db: &Connection, id: &str) -> Result<f32> {
+    let value: Option<String> = db
+        .query_row(
+            "SELECT value FROM preferences WHERE name = ?1",
+            [format!("zoom:{id}")],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(value
+        .and_then(|value| value.parse().ok())
+        .filter(|value| (MIN_ZOOM..=MAX_ZOOM).contains(value))
+        .unwrap_or(1.))
+}
+
 fn latest_deleted(db: &Connection, space: &str) -> Result<Option<Uuid>> {
     let id: Option<String> = db
         .query_row(
@@ -666,6 +703,27 @@ fn event(db: &Connection, space: Uuid, id: Uuid, time: Timestamp, description: &
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn remembers_zoom_per_space() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let store = Store::open(temp.path().into())?;
+        let first = store.create("First".into())?;
+        let second = store.create("Second".into())?;
+        store.set_zoom(first.id, 1.25)?;
+        assert!(store.set_zoom(second.id, f32::NAN).is_err());
+        drop(store);
+        let store = Store::open(temp.path().into())?;
+        assert_eq!(
+            store
+                .load()?
+                .iter()
+                .map(|space| space.zoom)
+                .collect::<Vec<_>>(),
+            [1.25, 1.]
+        );
+        Ok(())
+    }
 
     #[test]
     fn link_labels_survive_reopen_and_endpoints_must_share_a_canvas() -> Result<()> {

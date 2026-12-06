@@ -1,5 +1,5 @@
 use crate::{
-    store::{BlockLink, Card, Content, Event, Space, Store, Timestamp},
+    store::{BlockLink, Card, Content, Event, MAX_ZOOM, MIN_ZOOM, Space, Store, Timestamp},
     theme::ThemePreference,
 };
 use chrono::{Local, Utc};
@@ -68,6 +68,7 @@ struct DragPreview {
     face: Option<(Card, Option<PathBuf>)>,
     selected: bool,
     scroll: ScrollHandle,
+    zoom: f32,
     offset: Point<Pixels>,
     source: Rc<Cell<Option<Uuid>>>,
     id: Uuid,
@@ -86,7 +87,7 @@ impl Render for DragPreview {
         let bounds = self.scroll.bounds();
         let natural = window.mouse_position() - self.offset;
         let viewport = bounds.origin - natural;
-        let position = clamp_drag(natural, bounds, size(px(WIDTH), px(HEIGHT))) - bounds.origin;
+        let position = clamp_drag(natural, bounds, card_size(self.zoom)) - bounds.origin;
         div().relative().child(
             div()
                 .absolute()
@@ -97,7 +98,7 @@ impl Render for DragPreview {
                 .overflow_hidden()
                 .when_some(self.face.as_ref(), |clip, (card, preview)| {
                     clip.child(
-                        card_face(card, preview.clone(), self.selected, cx)
+                        card_face(card, preview.clone(), self.selected, self.zoom, cx)
                             .absolute()
                             .left(position.x)
                             .top(position.y),
@@ -740,7 +741,7 @@ impl Workspace {
 
     fn next_slot(&self, index: usize) -> Point<Pixels> {
         let space = &self.spaces[index];
-        let viewport = f32::from(self.scroll.bounds().size.width).max(460.);
+        let viewport = (f32::from(self.scroll.bounds().size.width) / space.zoom).max(460.);
         let columns = (((viewport - MARGIN) / (WIDTH + MARGIN)) as usize).max(1);
         let occupied: Vec<_> = space
             .cards
@@ -909,7 +910,7 @@ impl Workspace {
     }
 
     fn drop_point(&self, window: &Window, offset: Point<Pixels>) -> Point<Pixels> {
-        let position = window.mouse_position() - self.origin.get() - offset;
+        let position = (window.mouse_position() - self.origin.get() - offset) / self.space().zoom;
         point(
             px(f32::from(position.x).clamp(0., 250_000.)),
             px(f32::from(position.y).clamp(0., 250_000.)),
@@ -920,11 +921,13 @@ impl Workspace {
         if self.space().id != moving.space || self.timeline.is_some() {
             return;
         }
-        let position = clamp_drag(
+        let zoom = self.space().zoom;
+        let position = (clamp_drag(
             window.mouse_position() - moving.offset.get(),
             self.scroll.bounds(),
-            size(px(WIDTH), px(HEIGHT)),
-        ) - self.origin.get();
+            card_size(zoom),
+        ) - self.origin.get())
+            / zoom;
         let x = f32::from(position.x).clamp(0., 250_000.);
         let y = f32::from(position.y).clamp(0., 250_000.);
         match self.store.move_card(moving.space, moving.id, x, y) {
@@ -965,10 +968,65 @@ impl Workspace {
         }
     }
 
+    fn zoom_canvas(&mut self, zoom: f32, anchor: Point<Pixels>, cx: &mut Context<Self>) {
+        if cx.has_active_drag() {
+            return;
+        }
+        let space = self.space();
+        let zoom = zoom.clamp(MIN_ZOOM, MAX_ZOOM);
+        if zoom == space.zoom {
+            return;
+        }
+        if let Err(error) = self.store.set_zoom(space.id, zoom) {
+            self.report(true, format!("{error:#}"), cx);
+            return;
+        }
+        let anchor = anchor - self.scroll.bounds().origin;
+        let offset = anchor - (anchor - self.scroll.offset()) * (zoom / space.zoom);
+        self.scroll
+            .set_offset(point(offset.x.min(px(0.)), offset.y.min(px(0.))));
+        self.spaces[self.active].zoom = zoom;
+        cx.notify();
+    }
+
+    fn zoom_controls(&self, cx: &mut Context<Self>) -> Div {
+        let zoom = self.space().zoom;
+        div()
+            .flex()
+            .items_center()
+            .gap_1()
+            .flex_shrink_0()
+            .children(
+                [
+                    ("zoom-out", "−".to_owned(), "Zoom out", zoom / 1.25),
+                    (
+                        "zoom-reset",
+                        format!("{:.0}%", zoom * 100.),
+                        "Reset zoom",
+                        1.,
+                    ),
+                    ("zoom-in", "+".to_owned(), "Zoom in", zoom * 1.25),
+                ]
+                .into_iter()
+                .map(|(id, label, hint, next)| {
+                    Button::new(id)
+                        .ghost()
+                        .small()
+                        .label(label)
+                        .tooltip(hint)
+                        .accessibility_label(hint)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.zoom_canvas(next, this.scroll.bounds().center(), cx);
+                        }))
+                }),
+            )
+    }
+
     fn board(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.theme().colors;
         let origin = self.origin.clone();
         let space = self.space();
+        let zoom = space.zoom;
         let waiting = self.pending.iter().filter(|(id, _, _)| *id == space.id);
         let (connectors, labels) = self.canvas_links(cx);
         let width = space
@@ -1005,12 +1063,13 @@ impl Workspace {
                 canvas(
                     |_, _, _| {},
                     move |bounds, _, window, _| {
-                        let columns = (f32::from(bounds.size.width) / 22.) as usize;
-                        let rows = (f32::from(bounds.size.height) / 22.) as usize;
+                        let step = 22. * zoom;
+                        let columns = (f32::from(bounds.size.width) / step) as usize;
+                        let rows = (f32::from(bounds.size.height) / step) as usize;
                         for x in 0..columns {
                             for y in 0..rows {
                                 let at = bounds.origin
-                                    + point(px(10. + x as f32 * 22.), px(10. + y as f32 * 22.));
+                                    + point(px(10. + x as f32 * step), px(10. + y as f32 * step));
                                 window.paint_quad(fill(
                                     Bounds::new(at, size(px(1.3), px(1.3))),
                                     colors.border,
@@ -1040,6 +1099,20 @@ impl Workspace {
                         MouseButton::Left,
                         cx.listener(|this, _, window, cx| this.focus.focus(window, cx)),
                     )
+                    .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
+                        if event.modifiers.control || event.modifiers.platform {
+                            let steps = match event.delta {
+                                ScrollDelta::Pixels(delta) => f32::from(delta.y) / 100.,
+                                ScrollDelta::Lines(delta) => delta.y,
+                            };
+                            this.zoom_canvas(
+                                this.space().zoom * 1.25_f32.powf(steps),
+                                event.position,
+                                cx,
+                            );
+                            cx.stop_propagation();
+                        }
+                    }))
                     .drag_over::<ExternalPaths>(move |style, _, _, _| {
                         style.bg(colors.primary.opacity(0.10))
                     })
@@ -1056,8 +1129,8 @@ impl Workspace {
                     .child(
                         div()
                             .relative()
-                            .w(px(width.max(canvas_width)))
-                            .h(px(height.max(canvas_height)))
+                            .w(px((width * zoom).max(canvas_width)))
+                            .h(px((height * zoom).max(canvas_height)))
                             .min_h_full()
                             .min_w_full()
                             .flex_shrink_0()
@@ -1090,10 +1163,10 @@ impl Workspace {
                                 div()
                                     .id(SharedString::from(format!("{owner}-{id}")))
                                     .absolute()
-                                    .top(position.y)
-                                    .left(position.x)
-                                    .w(px(WIDTH))
-                                    .h(px(HEIGHT))
+                                    .top(position.y * zoom)
+                                    .left(position.x * zoom)
+                                    .w(px(WIDTH * zoom))
+                                    .h(px(HEIGHT * zoom))
                                     .rounded_lg()
                                     .border_1()
                                     .border_color(colors.border)
@@ -1124,6 +1197,7 @@ impl Workspace {
             let Some((start, end, direction)) = link_line(source, target) else {
                 continue;
             };
+            let (start, end) = (start * space.zoom, end * space.zoom);
             lines.push((start, end, direction));
             let midpoint = point((start.x + end.x) / 2., (start.y + end.y) / 2.);
             let (source, target) = (link.source, link.target);
@@ -1176,15 +1250,16 @@ impl Workspace {
         let id = card.id;
         let selected = self.panel == Panel::Card(id) || self.link_source == Some(id);
         let space = self.space().id;
+        let zoom = self.space().zoom;
         let workspace = cx.weak_entity();
         let link_workspace = workspace.clone();
         let source = self.dragged_card.clone();
         let scroll = self.scroll.clone();
-        card_face(card, self.preview_path(card), selected, cx)
+        card_face(card, self.preview_path(card), selected, zoom, cx)
             .id(SharedString::from(id.to_string()))
             .absolute()
-            .top(px(card.y))
-            .left(px(card.x))
+            .top(px(card.y * zoom))
+            .left(px(card.x * zoom))
             .when(cx.has_active_drag() && source.get() == Some(id), |tile| {
                 tile.opacity(0.)
             })
@@ -1192,19 +1267,23 @@ impl Workspace {
             .hover(move |style| style.border_color(colors.muted_foreground))
             .on_click(cx.listener(move |this, _, window, cx| this.select_card(id, window, cx)))
             .child(
-                div().absolute().top(px(5.)).right(px(5.)).child(
-                    Button::new("block-info")
-                        .ghost()
-                        .small()
-                        .size(px(24.))
-                        .label("ⓘ")
-                        .accessibility_label("Block info")
-                        .tooltip("Block info")
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            cx.stop_propagation();
-                            this.set_panel(Panel::Card(id), window, cx);
-                        })),
-                ),
+                div()
+                    .absolute()
+                    .top(px(5. * zoom))
+                    .right(px(5. * zoom))
+                    .child(
+                        Button::new("block-info")
+                            .ghost()
+                            .small()
+                            .size(px((24. * zoom).max(14.)))
+                            .label("ⓘ")
+                            .accessibility_label("Block info")
+                            .tooltip("Block info")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.set_panel(Panel::Card(id), window, cx);
+                            })),
+                    ),
             )
             .on_drag(
                 MoveCard {
@@ -1228,6 +1307,7 @@ impl Workspace {
                         face,
                         selected,
                         scroll: scroll.clone(),
+                        zoom,
                         offset,
                         source: source.clone(),
                         id,
@@ -1783,6 +1863,7 @@ impl Render for Workspace {
                                     )
                                 },
                             )
+                            .when(!timeline, |bar| bar.child(self.zoom_controls(cx)))
                             .child(div().flex_shrink_0().pl_3().child(
                                 if self.pending.is_empty() {
                                     format!(
@@ -1822,15 +1903,19 @@ fn link_line(
     ))
 }
 
-fn card_face(card: &Card, preview: Option<PathBuf>, selected: bool, cx: &App) -> Div {
+fn card_size(zoom: f32) -> Size<Pixels> {
+    size(px(WIDTH * zoom), px(HEIGHT * zoom))
+}
+
+fn card_face(card: &Card, preview: Option<PathBuf>, selected: bool, zoom: f32, cx: &App) -> Div {
     let colors = cx.theme().colors;
     div()
         .text_color(colors.foreground)
-        .w(px(WIDTH))
-        .h(px(HEIGHT))
+        .w(px(WIDTH * zoom))
+        .h(px(HEIGHT * zoom))
         .flex()
         .flex_col()
-        .gap_2()
+        .gap(px(8. * zoom))
         .rounded_lg()
         .border_1()
         .border_color(if selected {
@@ -1839,14 +1924,15 @@ fn card_face(card: &Card, preview: Option<PathBuf>, selected: bool, cx: &App) ->
             colors.border
         })
         .bg(colors.secondary)
-        .p_3()
+        .p(px(12. * zoom))
         .overflow_hidden()
         .child(
             div()
                 .flex()
                 .justify_between()
-                .pr(px(23.))
-                .text_xs()
+                .pr(px((23. * zoom).max(14.)))
+                .text_size(px(12. * zoom))
+                .line_height(px(16. * zoom))
                 .text_color(colors.muted_foreground)
                 .child(div().text_color(colors.primary).child(card.content.kind()))
                 .child(
@@ -1860,21 +1946,23 @@ fn card_face(card: &Card, preview: Option<PathBuf>, selected: bool, cx: &App) ->
             tile.child(
                 img(path)
                     .w_full()
-                    .h(px(77.))
+                    .h(px(77. * zoom))
                     .rounded_sm()
                     .object_fit(ObjectFit::Contain),
             )
         })
         .child(
             div()
-                .text_sm()
+                .text_size(px(14. * zoom))
+                .line_height(px(20. * zoom))
                 .overflow_hidden()
                 .child(excerpt(card.content.label(), 160)),
         )
         .when_some(card.annotations.last(), |tile, annotation| {
             tile.child(
                 div()
-                    .text_xs()
+                    .text_size(px(12. * zoom))
+                    .line_height(px(16. * zoom))
                     .text_color(colors.muted_foreground)
                     .overflow_hidden()
                     .child(excerpt(&annotation.body, 75)),
