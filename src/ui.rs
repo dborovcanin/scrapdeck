@@ -1461,8 +1461,35 @@ impl Workspace {
                 let card = cards.get(&id);
                 let source = card.map_or_else(
                     || "Deleted block".to_owned(),
-                    |card| excerpt(card.content.label(), 110),
+                    |card| timeline_preview(card.content.label()),
                 );
+                let source_row = div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .when_some(card, |row, card| {
+                        row.child(
+                            div()
+                                .flex_shrink_0()
+                                .rounded_full()
+                                .px_2()
+                                .bg(colors.secondary)
+                                .text_xs()
+                                .text_color(colors.primary)
+                                .child(card.content.kind()),
+                        )
+                    })
+                    .child(
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_color(if event.is_capture {
+                                colors.foreground
+                            } else {
+                                colors.muted_foreground
+                            })
+                            .child(source),
+                    );
                 div()
                     .when(new_day, |group| {
                         group.child(
@@ -1518,20 +1545,21 @@ impl Workspace {
                                         div()
                                             .flex_1()
                                             .min_w_0()
-                                            .child(
-                                                div()
-                                                    .text_sm()
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .child(excerpt(&event.description, 240)),
-                                            )
-                                            .child(
-                                                div()
-                                                    .mt_1()
-                                                    .text_xs()
-                                                    .text_color(colors.muted_foreground)
-                                                    .truncate()
-                                                    .child(source),
-                                            ),
+                                            .text_size(if event.is_capture {
+                                                px(14.)
+                                            } else {
+                                                px(12.)
+                                            })
+                                            .when(!event.is_capture, |details| {
+                                                details.child(
+                                                    div()
+                                                        .mb_1()
+                                                        .text_sm()
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .child(excerpt(&event.description, 240)),
+                                                )
+                                            })
+                                            .child(source_row),
                                     ),
                             ),
                     )
@@ -2249,6 +2277,17 @@ fn button(
             })
         })
         .child(label.into())
+}
+
+fn timeline_preview(text: &str) -> String {
+    const LIMIT: usize = 110;
+    let flattened: String = text
+        .split_whitespace()
+        .flat_map(|word| std::iter::once(' ').chain(word.chars()))
+        .skip(1)
+        .take(LIMIT + 1)
+        .collect();
+    excerpt(&flattened, LIMIT)
 }
 
 fn excerpt(text: &str, limit: usize) -> String {

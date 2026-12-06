@@ -107,6 +107,7 @@ pub struct Event {
     pub card: Uuid,
     pub at: Timestamp,
     pub description: String,
+    pub is_capture: bool,
 }
 
 #[derive(Clone)]
@@ -530,7 +531,9 @@ impl Store {
     pub fn timeline(&self, space: Uuid) -> Result<Vec<Event>> {
         let db = self.db.lock().unwrap();
         let mut statement = db.prepare(
-            "SELECT card, occurred_at, description FROM events WHERE space = ?1
+            "SELECT card, occurred_at, description,
+                    description = 'Captured' AND seq = MIN(seq) OVER (PARTITION BY card)
+             FROM events WHERE space = ?1
              ORDER BY occurred_at DESC, seq DESC",
         )?;
         let mut rows = statement.query([space.to_string()])?;
@@ -540,6 +543,7 @@ impl Store {
                 card: Uuid::parse_str(row.get_ref(0)?.as_str()?)?,
                 at: row.get_ref(1)?.as_str()?.parse()?,
                 description: row.get(2)?,
+                is_capture: row.get(3)?,
             });
         }
         Ok(result)
@@ -987,6 +991,7 @@ mod tests {
         };
         store.save(space.id, &card)?;
         store.save_annotation(space.id, id, None, "What mattered".into())?;
+        store.save_annotation(space.id, id, None, "Captured".into())?;
         store.move_card(space.id, id, 300., 400.)?;
         store.select(space.id)?;
         let orphan = Uuid::new_v4().to_string();
@@ -1005,7 +1010,11 @@ mod tests {
         assert_eq!(restored.id, id);
         assert_eq!(restored.annotations[0].body, "What mattered");
         assert_eq!(restored.x, 300.);
-        assert_eq!(store.timeline(space.id)?[0].description, "What mattered");
+        let events = store.timeline(space.id)?;
+        assert_eq!(events[0].description, "Captured");
+        assert!(!events[0].is_capture);
+        assert_eq!(events[1].description, "What mattered");
+        assert!(events[2].is_capture);
         Ok(())
     }
 }
