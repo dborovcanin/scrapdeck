@@ -8,6 +8,7 @@ use gpui::*;
 use gpui_component::{
     ActiveTheme as _, IndexPath,
     input::{Input, InputState, Textarea, TextareaState},
+    menu::{ContextMenuExt, PopupMenuItem},
     select::{Select, SelectEvent, SelectState},
 };
 use std::{cell::Cell, path::PathBuf, rc::Rc};
@@ -39,6 +40,8 @@ enum Panel {
     Closed,
     Write,
     Space,
+    RenameSpace(Uuid),
+    DeleteSpace(Uuid),
     Card(Uuid),
 }
 
@@ -101,6 +104,7 @@ pub struct Workspace {
     saving_annotation: bool,
     changing_deletion: bool,
     creating: bool,
+    deleting_space: bool,
     timeline: Option<Vec<Event>>,
     timeline_generation: u64,
     status: Option<(bool, String)>,
@@ -163,6 +167,7 @@ impl Workspace {
             saving_annotation: false,
             changing_deletion: false,
             creating: false,
+            deleting_space: false,
             timeline: None,
             timeline_generation: 0,
             status: None,
@@ -178,6 +183,7 @@ impl Workspace {
             && !self.saving_annotation
             && !self.changing_deletion
             && !self.creating
+            && !self.deleting_space
         {
             return true;
         }
@@ -206,7 +212,9 @@ impl Workspace {
         self.panel = panel;
         match panel {
             Panel::Write => self.note.update(cx, |state, cx| state.focus(window, cx)),
-            Panel::Space => self.name.update(cx, |state, cx| state.focus(window, cx)),
+            Panel::Space | Panel::RenameSpace(_) => {
+                self.name.update(cx, |state, cx| state.focus(window, cx))
+            }
             _ => self.focus.focus(window, cx),
         }
         cx.notify();
@@ -268,7 +276,7 @@ impl Workspace {
                     self.set_panel(Panel::Closed, window, cx);
                 }
             }
-            Panel::Space if !self.creating => {
+            Panel::Space | Panel::RenameSpace(_) if !self.creating && !self.deleting_space => {
                 let name = self.name.read(cx).value();
                 let name = name.trim().to_owned();
                 if name.is_empty() || name.chars().count() > 80 {
@@ -277,18 +285,39 @@ impl Workspace {
                 }
                 self.creating = true;
                 let store = self.store.clone();
-                let task = cx.background_spawn(async move { store.create(name) });
+                let panel = self.panel;
+                let task = cx.background_spawn(async move {
+                    if let Panel::RenameSpace(id) = panel {
+                        store.rename_space(id, &name)?;
+                        anyhow::Ok((id, name, None))
+                    } else {
+                        let space = store.create(name)?;
+                        Ok((space.id, space.name.clone(), Some(space)))
+                    }
+                });
                 cx.spawn_in(window, async move |this, cx| {
                     let result = task.await;
                     let _ = this.update_in(cx, |this, window, cx| {
                         this.creating = false;
                         match result {
-                            Ok(space) => {
+                            Ok((_, _, Some(space))) => {
                                 this.spaces.push(space);
-                                this.name
-                                    .update(cx, |state, cx| state.set_value("", window, cx));
-                                if this.panel == Panel::Space {
+                                if this.panel == panel {
+                                    this.name
+                                        .update(cx, |state, cx| state.set_value("", window, cx));
                                     this.switch(this.spaces.len() - 1, window, cx);
+                                }
+                            }
+                            Ok((id, name, None)) => {
+                                if let Some(space) =
+                                    this.spaces.iter_mut().find(|space| space.id == id)
+                                {
+                                    space.name = name;
+                                }
+                                if this.panel == panel {
+                                    this.name
+                                        .update(cx, |state, cx| state.set_value("", window, cx));
+                                    this.set_panel(Panel::Closed, window, cx);
                                 }
                             }
                             Err(error) => this.report(true, format!("{error:#}"), cx),
@@ -298,7 +327,9 @@ impl Workspace {
                 })
                 .detach();
             }
-            Panel::Card(id) if !self.saving_annotation && !self.changing_deletion => {
+            Panel::Card(id)
+                if !self.saving_annotation && !self.changing_deletion && !self.deleting_space =>
+            {
                 let text = self.annotation.read(cx).value().to_string();
                 if text.trim().is_empty() {
                     self.report(true, "Enter an annotation", cx);
@@ -356,8 +387,102 @@ impl Workspace {
         }
     }
 
+    fn delete_space(&mut self, id: Uuid, window: &Window, cx: &mut Context<Self>) {
+        if self.deleting_space
+            || self.creating
+            || self.saving_annotation
+            || self.changing_deletion
+            || !self.pending.is_empty()
+        {
+            self.report(true, "Wait for saves before deleting a space.", cx);
+            return;
+        }
+        self.deleting_space = true;
+        let store = self.store.clone();
+        let task = cx.background_spawn(async move { store.delete_space(id) });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.deleting_space = false;
+                if let Err(error) = result {
+                    this.report(true, format!("{error:#}"), cx);
+                    return;
+                }
+                let active = this.space().id;
+                this.spaces.retain(|space| space.id != id);
+                if active == id {
+                    this.switch(0, window, cx);
+                } else {
+                    this.active = this
+                        .spaces
+                        .iter()
+                        .position(|space| space.id == active)
+                        .unwrap_or(0);
+                    if this.panel == Panel::DeleteSpace(id) {
+                        this.set_panel(Panel::Closed, window, cx);
+                    }
+                }
+                this.report(false, "Space deleted", cx);
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn space_row(
+        &self,
+        index: usize,
+        space: &Space,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let id = space.id;
+        let workspace = cx.weak_entity();
+        button(
+            cx,
+            SharedString::from(id.to_string()),
+            excerpt(&space.name, 20),
+            self.active == index,
+        )
+        .w_full()
+        .focusable()
+        .on_click(cx.listener(move |this, _, window, cx| {
+            if let Some(index) = this.spaces.iter().position(|space| space.id == id) {
+                this.switch(index, window, cx);
+            }
+        }))
+        .context_menu(move |menu, _, cx| {
+            let edit = workspace.clone();
+            let delete = workspace.clone();
+            let can_delete = workspace
+                .upgrade()
+                .is_some_and(|view| view.read(cx).spaces.len() > 1);
+            menu.item(
+                PopupMenuItem::new("Rename space").on_click(move |_, window, cx| {
+                    let _ = edit.update(cx, |this, cx| {
+                        if let Some(space) = this.spaces.iter().find(|space| space.id == id) {
+                            let name = space.name.clone();
+                            this.name
+                                .update(cx, |state, cx| state.set_value(name, window, cx));
+                            this.set_panel(Panel::RenameSpace(id), window, cx);
+                        }
+                    });
+                }),
+            )
+            .item(
+                PopupMenuItem::new("Delete space")
+                    .danger()
+                    .disabled(!can_delete)
+                    .on_click(move |_, window, cx| {
+                        let _ = delete.update(cx, |this, cx| {
+                            this.set_panel(Panel::DeleteSpace(id), window, cx)
+                        });
+                    }),
+            )
+        })
+    }
+
     fn change_deletion(&mut self, action: Deletion, window: &Window, cx: &mut Context<Self>) {
-        if self.changing_deletion || self.saving_annotation {
+        if self.changing_deletion || self.saving_annotation || self.deleting_space {
             return;
         }
         let space_id = self.space().id;
@@ -412,7 +537,7 @@ impl Workspace {
 
     fn paste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let task = cx.read_from_clipboard_async();
-        let space = self.active;
+        let space = self.space().id;
         let at = Utc::now();
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
@@ -432,7 +557,9 @@ impl Workspace {
                     if !text.trim().is_empty() && entries.is_empty() {
                         entries.push(Capture::Text(text));
                     }
-                    this.capture(space, at, entries, None, window, cx);
+                    if let Some(index) = this.spaces.iter().position(|item| item.id == space) {
+                        this.capture(index, at, entries, None, window, cx);
+                    }
                 }
                 Ok(None) => this.report(true, "The clipboard has no supported capture.", cx),
                 Err(error) => this.report(true, error.to_string(), cx),
@@ -448,13 +575,16 @@ impl Workspace {
             multiple: true,
             prompt: Some("Attach files".into()),
         });
-        let space = self.active;
+        let space = self.space().id;
         cx.spawn_in(window, async move |this, cx| {
             let result = paths.await;
             let _ = this.update_in(cx, |this, window, cx| match result {
                 Ok(Ok(Some(paths))) => {
+                    let Some(index) = this.spaces.iter().position(|item| item.id == space) else {
+                        return;
+                    };
                     this.capture(
-                        space,
+                        index,
                         Utc::now(),
                         paths.into_iter().map(Capture::File).collect(),
                         None,
@@ -515,6 +645,10 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.deleting_space {
+            self.report(true, "Wait for the space deletion to finish.", cx);
+            return false;
+        }
         if entries.is_empty()
             || entries
                 .iter()
@@ -945,6 +1079,8 @@ impl Workspace {
             Panel::Closed => "",
             Panel::Write => "New text",
             Panel::Space => "New space",
+            Panel::RenameSpace(_) => "Rename space",
+            Panel::DeleteSpace(_) => "Delete space",
             Panel::Card(_) => "Info",
         };
         let mut section = div()
@@ -981,13 +1117,15 @@ impl Workspace {
                         .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
                 );
             }
-            Panel::Space => {
+            Panel::Space | Panel::RenameSpace(_) => {
                 section = section.child(Input::new(&self.name)).child(
                     button(
                         cx,
                         "create-space",
                         if self.creating {
-                            "Creating…"
+                            "Saving…"
+                        } else if matches!(self.panel, Panel::RenameSpace(_)) {
+                            "Save name"
                         } else {
                             "Create space"
                         },
@@ -996,6 +1134,18 @@ impl Workspace {
                     .mt_3()
                     .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
                 );
+            }
+            Panel::DeleteSpace(id) => {
+                if let Some(space) = self.spaces.iter().find(|space| space.id == id) {
+                    section = section.child(div().text_sm().child(format!(
+                        "Delete “{}” and all of its captures and history? This can’t be undone.",
+                        space.name
+                    ))).child(
+                        button(cx, "confirm-delete-space", if self.deleting_space { "Deleting…" } else { "Delete space" }, false)
+                            .mt_3().text_color(colors.danger)
+                            .on_click(cx.listener(move |this, _, window, cx| this.delete_space(id, window, cx))),
+                    );
+                }
             }
             Panel::Card(id) => {
                 if let Some(card) = self.space().cards.iter().find(|card| card.id == id) {
@@ -1137,7 +1287,6 @@ impl Render for Workspace {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.theme().colors;
         let count = self.space().cards.len();
-        let active = self.active;
         let timeline = self.timeline.is_some();
         div()
             .key_context("Scrapdeck")
@@ -1210,18 +1359,12 @@ impl Render for Workspace {
                             .flex()
                             .flex_col()
                             .gap_1()
-                            .children(self.spaces.iter().enumerate().map(|(index, space)| {
-                                button(
-                                    cx,
-                                    ("space", index),
-                                    excerpt(&space.name, 20),
-                                    active == index,
-                                )
-                                .w_full()
-                                .on_click(cx.listener(
-                                    move |this, _, window, cx| this.switch(index, window, cx),
-                                ))
-                            })),
+                            .children(
+                                self.spaces
+                                    .iter()
+                                    .enumerate()
+                                    .map(|(index, space)| self.space_row(index, space, cx)),
+                            ),
                     )
                     .child(
                         div().h(px(32.)).flex_shrink_0().child(

@@ -280,6 +280,34 @@ impl Store {
         })
     }
 
+    pub fn rename_space(&self, id: Uuid, name: &str) -> Result<()> {
+        let changed = self.db.lock().unwrap().execute(
+            "UPDATE spaces SET name = ?1 WHERE id = ?2",
+            params![name, id.to_string()],
+        )?;
+        anyhow::ensure!(changed == 1, "Space no longer exists.");
+        Ok(())
+    }
+
+    pub fn delete_space(&self, id: Uuid) -> Result<()> {
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction()?;
+        let spaces: u32 = tx.query_row("SELECT COUNT(*) FROM spaces", [], |row| row.get(0))?;
+        anyhow::ensure!(spaces > 1, "Keep at least one space.");
+        let id = id.to_string();
+        tx.execute("DELETE FROM events WHERE space = ?1", [&id])?;
+        tx.execute("DELETE FROM cards WHERE space = ?1", [&id])?;
+        let changed = tx.execute("DELETE FROM spaces WHERE id = ?1", [&id])?;
+        anyhow::ensure!(changed == 1, "Space no longer exists.");
+        tx.execute(
+            "UPDATE preferences SET value = (SELECT id FROM spaces ORDER BY rowid LIMIT 1)
+             WHERE name = 'active_space' AND value = ?1",
+            [&id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn active(&self) -> Result<Option<Uuid>> {
         let id: Option<String> = self
             .db
@@ -567,6 +595,34 @@ fn event(db: &Connection, space: Uuid, id: Uuid, time: Timestamp, description: &
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn deleting_active_space_keeps_other_spaces_and_reassigns_active() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = Store::open(root.path().into())?;
+        let kept = store.create("Inbox".into())?;
+        let removed = store.create("Testing".into())?;
+        store.select(removed.id)?;
+        store.rename_space(kept.id, "Notes")?;
+        let capture = Card {
+            id: Uuid::new_v4(),
+            captured_at: Utc::now(),
+            content: Content::text("Capture".into()),
+            annotations: Vec::new(),
+            x: 10.,
+            y: 20.,
+        };
+        store.save(removed.id, &capture)?;
+        store.save_annotation(removed.id, capture.id, None, "Annotation".into())?;
+        store.delete_space(removed.id)?;
+        assert_eq!(store.active()?, Some(kept.id));
+        let spaces = store.load()?;
+        assert_eq!(spaces.len(), 1);
+        assert_eq!(spaces[0].name, "Notes");
+        assert!(store.timeline(removed.id)?.is_empty());
+        assert!(store.delete_space(kept.id).is_err());
+        Ok(())
+    }
 
     #[test]
     fn creates_small_previews_and_preserves_originals() -> Result<()> {
