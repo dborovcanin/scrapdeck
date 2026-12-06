@@ -68,7 +68,9 @@ scrapdeck-capture status
 
 Stop it with `systemctl --user stop scrapdeck-capture.service`, or `disable --now` to stop starting it. Its unit is separate from `scrapdeck.service`, which keeps the desktop app ready to open from a shortcut or the tray.
 
-Open **Clipboard history** with **Ctrl+Shift+H** or run `scrapdeck --history` from a desktop shortcut. Search, use the arrow keys to select a result, and press **Enter** to copy it. The selected image shows a thumbnail. Choose a canvas in **Save to**, then click **Save** on an item. Images and paths to existing local files are imported as attachments. The resulting block survives deletion of the source file or history entry.
+Open **Clipboard history** with **Ctrl+Shift+H** or run `scrapdeck --history` from a desktop shortcut. Search, use the arrow keys to select a result, and press **Enter** to copy it. Images show thumbnails.
+
+To put clipboard items on a canvas, choose **Clipboard** in the canvas toolbar. The sidebar lists recent items with search and thumbnails, and refreshes when you return to the window. Drag an item onto the canvas to place it there, or double-click it to add it in the next free spot. Images and paths to existing local files are imported as attachments. The resulting block survives deletion of the source file or history entry.
 
 The service stores text, links, file paths, and the original bytes of PNG clipboard images. It caps individual text items at 1 MiB and PNGs at 16 MiB and 16 megapixels. Up to 1,000 entries share a 32 MiB text and search-index budget and a 128 MiB budget for images and thumbnails. The service skips clipboard offers carrying a supported sensitive hint. Unmarked clipboard content may be saved. **Pause** persists across restarts. **Clear** deletes saved history. The history database lives in `$XDG_DATA_HOME/scrapdeck-capture` (default `~/.local/share/scrapdeck-capture`). Raw history is outside the canvas chat context.
 
