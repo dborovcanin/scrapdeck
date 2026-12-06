@@ -19,17 +19,17 @@ fn main() {
 
 fn run() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
-    let (service, history) = match args.next() {
-        None => (false, false),
+    let (service, view) = match args.next() {
+        None => (false, Signal::Activate),
         Some(arg) if arg == "--service" && args.next().is_none() => {
             anyhow::ensure!(
                 cfg!(target_os = "linux"),
                 "Desktop service mode requires Linux"
             );
-            (true, false)
+            (true, Signal::Activate)
         }
         #[cfg(target_os = "linux")]
-        Some(arg) if arg == "--history" && args.next().is_none() => (false, true),
+        Some(arg) if arg == "--history" && args.next().is_none() => (false, Signal::History),
         Some(arg) if (arg == "-h" || arg == "--help") && args.next().is_none() => {
             println!(
                 "Usage: scrapdeck [--service | --history]\n\n  --service  Wait for activation in the background (Linux)\n  --history  Open clipboard history (Linux)"
@@ -48,7 +48,7 @@ fn run() -> Result<()> {
     match lock.try_lock() {
         Ok(()) => {}
         Err(std::fs::TryLockError::WouldBlock) if service => return Ok(()),
-        Err(std::fs::TryLockError::WouldBlock) => return summon(&root, history),
+        Err(std::fs::TryLockError::WouldBlock) => return summon(&root, view),
         Err(error) => return Err(error.into()),
     }
 
@@ -88,7 +88,7 @@ fn run() -> Result<()> {
         preference.apply(cx.window_appearance(), cx);
         ui::bind_keys(cx);
         if !service {
-            if let Err(error) = open_requested_view(&store, history, cx) {
+            if let Err(error) = open_requested_view(&store, view, cx) {
                 error_slot.replace(Some(error));
                 cx.quit();
                 return;
@@ -107,7 +107,7 @@ fn run() -> Result<()> {
                 while let Ok(signal) = signals.recv().await {
                     let result = cx.update(|cx| match signal {
                         Signal::Reload => reload_workspace(cx),
-                        _ => open_requested_view(&store, signal == Signal::History, cx),
+                        _ => open_requested_view(&store, signal, cx),
                     });
                     if let Err(error) = result {
                         eprintln!("Scrapdeck: activation failed: {error:#}");
@@ -142,10 +142,12 @@ fn run() -> Result<()> {
     }
 }
 
-fn open_requested_view(store: &store::Store, history: bool, cx: &mut App) -> Result<()> {
+fn open_requested_view(store: &store::Store, view: Signal, cx: &mut App) -> Result<()> {
     activate_workspace(store, cx)?;
     #[cfg(target_os = "linux")]
-    if history && let Some((window, workspace)) = workspace(cx) {
+    if view == Signal::History
+        && let Some((window, workspace)) = workspace(cx)
+    {
         window.update(cx, |_, window, cx| {
             workspace.update(cx, |workspace, cx| {
                 workspace.open_clipboard_history(window, cx)
@@ -153,21 +155,21 @@ fn open_requested_view(store: &store::Store, history: bool, cx: &mut App) -> Res
         })?;
     }
     #[cfg(not(target_os = "linux"))]
-    let _ = history;
+    let _ = view;
     Ok(())
 }
 
 fn workspace(cx: &mut App) -> Option<(WindowHandle<gpui_component::Root>, Entity<ui::Workspace>)> {
-    let window = cx
-        .windows()
-        .first()
-        .and_then(|window| window.downcast::<gpui_component::Root>())?;
-    let workspace = window
-        .read_with(cx, |root, _| {
-            root.view().clone().downcast::<ui::Workspace>().ok()
-        })
-        .ok()??;
-    Some((window, workspace))
+    // The picker has its own window, so look for the one holding the workspace.
+    cx.windows().into_iter().find_map(|window| {
+        let window = window.downcast::<gpui_component::Root>()?;
+        let workspace = window
+            .read_with(cx, |root, _| {
+                root.view().clone().downcast::<ui::Workspace>().ok()
+            })
+            .ok()??;
+        Some((window, workspace))
+    })
 }
 
 /// Another process, such as the MCP server, changed the library.
@@ -182,7 +184,7 @@ fn reload_workspace(cx: &mut App) -> Result<()> {
 
 #[cfg(any(unix, target_os = "windows"))]
 fn activate_workspace(store: &store::Store, cx: &mut App) -> Result<()> {
-    let Some(window) = cx.windows().first().copied() else {
+    let Some((window, _)) = workspace(cx) else {
         return open_workspace(store, cx);
     };
     window.update(cx, |_, window, cx| {
@@ -296,16 +298,11 @@ impl Drop for Socket {
 }
 
 #[cfg(unix)]
-fn summon(root: &std::path::Path, history: bool) -> Result<()> {
+fn summon(root: &std::path::Path, signal: Signal) -> Result<()> {
     use std::{io::Write as _, os::unix::net::UnixStream, time::Duration};
     let socket = scrapdeck_core::library::socket(root);
     for _ in 0..30 {
         if let Ok(mut connection) = UnixStream::connect(&socket) {
-            let signal = if history {
-                Signal::History
-            } else {
-                Signal::Activate
-            };
             connection.write_all(&[signal.byte()])?;
             return Ok(());
         }
@@ -317,7 +314,7 @@ fn summon(root: &std::path::Path, history: bool) -> Result<()> {
 }
 
 #[cfg(not(unix))]
-fn summon(_: &std::path::Path, _: bool) -> Result<()> {
+fn summon(_: &std::path::Path, _: Signal) -> Result<()> {
     anyhow::bail!("Scrapdeck is already running.")
 }
 
