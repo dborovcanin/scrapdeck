@@ -841,7 +841,7 @@ impl Workspace {
             && self.space().cards.iter().any(|card| card.id == link.source)
         {
             self.link_source = None;
-            self.edit_link(link.source, target, window, cx);
+            self.connect(link.source, target, window, cx);
         }
     }
 
