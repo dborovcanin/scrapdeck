@@ -10,6 +10,7 @@ mod history;
 #[cfg(target_os = "linux")]
 pub mod picker;
 mod search;
+mod undo;
 mod writer;
 
 pub use icons::Assets;
@@ -57,11 +58,18 @@ actions!(
         LinkBlock,
         ToggleFavorite,
         TogglePan,
-        FitCanvas
+        FitCanvas,
+        Undo,
+        Redo
     ]
 );
 
 pub fn bind_keys(cx: &mut App) {
+    let (undo, redo, redo_alt) = if cfg!(target_os = "macos") {
+        ("cmd-z", "cmd-shift-z", "cmd-y")
+    } else {
+        ("ctrl-z", "ctrl-shift-z", "ctrl-y")
+    };
     let (paste, force_paste, compose, submit, find, link, favorite) = if cfg!(target_os = "macos") {
         (
             "cmd-v",
@@ -101,6 +109,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("/", OpenSearch, Some("ScrapdeckCanvas")),
         KeyBinding::new(submit, Submit, Some("Scrapdeck")),
         KeyBinding::new("escape", Dismiss, Some("Scrapdeck")),
+        KeyBinding::new(undo, Undo, Some("Scrapdeck")),
+        KeyBinding::new(redo, Redo, Some("Scrapdeck")),
+        KeyBinding::new(redo_alt, Redo, Some("Scrapdeck")),
     ]);
 }
 
@@ -121,8 +132,8 @@ enum Capture {
 }
 
 enum Deletion {
-    Delete(Uuid),
-    Restore(Uuid),
+    Delete(Vec<Uuid>),
+    Restore(Vec<Uuid>),
 }
 
 struct MoveCard {
@@ -311,6 +322,7 @@ pub struct Workspace {
     link_text: Entity<InputState>,
     /// The link whose label is being typed in place on the canvas.
     link_edit: Option<(Uuid, Uuid)>,
+    undo: undo::UndoHistory,
     pending: Vec<(Uuid, Uuid, Point<Pixels>)>,
     saving_annotation: bool,
     changing_deletion: bool,
@@ -442,6 +454,7 @@ impl Workspace {
             link_routes: RefCell::default(),
             link_text,
             link_edit: None,
+            undo: undo::UndoHistory::default(),
             pending: Vec::new(),
             saving_annotation: false,
             changing_deletion: false,
@@ -921,6 +934,7 @@ impl Workspace {
             let saved = link.clone();
             self.writer
                 .write(move |store| store.save_link(space, &saved));
+            self.record(undo::Change::Link(None, Some(link.clone())));
             self.spaces[self.active].links.push(link);
             self.report(false, "Linked. Type a label and press Enter, or Esc", cx);
         }
@@ -986,10 +1000,13 @@ impl Workspace {
             .find(|link| link.source == source && link.target == target)
             && link.label != label
         {
+            let before = link.clone();
             link.label = label;
             let saved = link.clone();
             self.writer
                 .write(move |store| store.save_link(space, &saved));
+            self.undo
+                .record(space, undo::Change::Link(Some(before), Some(link.clone())));
             self.report(false, "Link label saved", cx);
         }
         if refocus {
@@ -1014,68 +1031,120 @@ impl Workspace {
         let space = self.space().id;
         self.writer
             .write(move |store| store.remove_link(space, source, target));
-        self.spaces[self.active]
-            .links
-            .retain(|link| link.source != source || link.target != target);
+        let links = &mut self.spaces[self.active].links;
+        if let Some(index) = links
+            .iter()
+            .position(|link| link.source == source && link.target == target)
+        {
+            let removed = links.remove(index);
+            self.record(undo::Change::Link(Some(removed), None));
+        }
         self.link_edit = None;
         self.focus.focus(window, cx);
         self.report(false, "Link removed", cx);
     }
 
-    fn change_deletion(&mut self, action: Deletion, window: &Window, cx: &mut Context<Self>) {
+    /// Deletes or restores blocks. `record` adds the change to undo history; undo and redo
+    /// themselves pass false.
+    fn change_deletion(
+        &mut self,
+        action: Deletion,
+        record: bool,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.changing_deletion || self.saving_annotation || self.deleting_space {
             return;
         }
         let space_id = self.space().id;
         let store = self.store.clone();
         self.changing_deletion = true;
+        let restoring = matches!(action, Deletion::Restore(_));
         let task = cx.background_spawn(async move {
+            let mut changed = Vec::new();
+            let mut restored = Vec::new();
+            let mut last_deleted = None;
+            let mut error = None;
             match action {
-                Deletion::Delete(id) => store
-                    .delete_card(space_id, id)
-                    .map(|()| (id, None, Some(id))),
-                Deletion::Restore(id) => store
-                    .restore_card(space_id, id)
-                    .map(|(card, next)| (id, Some(card), next)),
+                Deletion::Delete(ids) => {
+                    for id in ids {
+                        match store.delete_card(space_id, id) {
+                            Ok(()) => {
+                                changed.push(id);
+                                last_deleted = Some(id);
+                            }
+                            Err(failure) => error = Some(failure),
+                        }
+                    }
+                }
+                Deletion::Restore(ids) => {
+                    for id in ids {
+                        match store.restore_card(space_id, id) {
+                            Ok((card, next)) => {
+                                changed.push(id);
+                                restored.push(card);
+                                last_deleted = next;
+                            }
+                            Err(failure) => error = Some(failure),
+                        }
+                    }
+                }
             }
+            (changed, restored, last_deleted, error)
         });
         cx.spawn_in(window, async move |this, cx| {
-            let result = task.await;
+            let (changed, restored, last_deleted, error) = task.await;
             let _ = this.update_in(cx, |this, window, cx| {
                 this.changing_deletion = false;
-                let (id, restored, last_deleted) = match result {
-                    Ok(change) => change,
-                    Err(error) => {
-                        this.report(true, format!("{error:#}"), cx);
-                        return;
-                    }
-                };
+                if let Some(error) = error.filter(|_| changed.is_empty()) {
+                    this.report(true, format!("{error:#}"), cx);
+                    return;
+                }
                 let active = this.space().id == space_id;
                 let Some(space) = this.spaces.iter_mut().find(|space| space.id == space_id) else {
                     cx.notify();
                     return;
                 };
                 space.last_deleted = last_deleted;
-                let message = if let Some(card) = restored {
-                    space.cards.push(card);
-                    "Block restored"
+                let count = changed.len();
+                let message = if restoring {
+                    space.cards.extend(restored);
+                    if count == 1 {
+                        "Block restored".to_owned()
+                    } else {
+                        format!("{count} blocks restored")
+                    }
                 } else {
-                    space.cards.retain(|card| card.id != id);
-                    if active && this.link_source == Some(id) {
+                    space.cards.retain(|card| !changed.contains(&card.id));
+                    if active && this.link_source.is_some_and(|id| changed.contains(&id)) {
                         this.link_source = None;
                     }
-                    if active && this.panel == Panel::Card(id) {
+                    if active && matches!(this.panel, Panel::Card(id) if changed.contains(&id)) {
                         this.set_panel(Panel::Closed, window, cx);
                     }
                     if active
-                        && this
-                            .link_edit
-                            .is_some_and(|(source, target)| source == id || target == id)
+                        && this.link_edit.is_some_and(|(source, target)| {
+                            changed.contains(&source) || changed.contains(&target)
+                        })
                     {
                         this.link_edit = None;
                     }
-                    "Block deleted"
+                    if count == 1 {
+                        "Block deleted".to_owned()
+                    } else {
+                        format!("{count} blocks deleted")
+                    }
                 };
+                if record {
+                    this.undo.record(
+                        space_id,
+                        if restoring {
+                            undo::Change::Add(changed)
+                        } else {
+                            undo::Change::Delete(changed)
+                        },
+                    );
+                }
                 if active && this.timeline.is_some() {
                     this.load_timeline(window, cx);
                 }
@@ -1333,12 +1402,14 @@ impl Workspace {
         cx.spawn_in(window, async move |this, cx| {
             let mut failures = Vec::new();
             let mut saved = 0;
+            let mut added = Vec::new();
             while let Ok((id, result)) = receiver.recv().await {
                 let _ = this.update_in(cx, |this, window, cx| {
                     this.pending.retain(|(_, pending, _)| *pending != id);
                     match result {
                         Ok(card) => {
                             saved += 1;
+                            added.push(card.id);
                             let active = this.space().id == space;
                             if let Some(target) =
                                 this.spaces.iter_mut().find(|item| item.id == space)
@@ -1358,6 +1429,9 @@ impl Workspace {
             let _ = this.update_in(cx, |this, window, cx| {
                 if this.space().id == space && this.timeline.is_some() {
                     this.load_timeline(window, cx);
+                }
+                if !added.is_empty() {
+                    this.undo.record(space, undo::Change::Add(added));
                 }
                 if failures.is_empty() {
                     this.report(false, format!("{saved} saved"), cx);
@@ -1403,8 +1477,12 @@ impl Workspace {
             .iter_mut()
             .find(|card| card.id == id)
         {
+            let before = (card.x, card.y);
             card.x = x;
             card.y = y;
+            if before != (x, y) {
+                self.record(undo::Change::Move(vec![(id, before, (x, y))]));
+            }
         }
         cx.notify();
     }
@@ -2135,7 +2213,12 @@ impl Workspace {
                         .on_click(move |_, window, cx| {
                             let _ = delete.update(cx, |this, cx| {
                                 if this.space().id == space {
-                                    this.change_deletion(Deletion::Delete(id), window, cx);
+                                    this.change_deletion(
+                                        Deletion::Delete(vec![id]),
+                                        true,
+                                        window,
+                                        cx,
+                                    );
                                 }
                             });
                         }),
@@ -2416,7 +2499,12 @@ impl Workspace {
                                     .text_color(colors.danger)
                                     .on_click(cx.listener(
                                         move |this, _, window, cx| {
-                                            this.change_deletion(Deletion::Delete(id), window, cx);
+                                            this.change_deletion(
+                                                Deletion::Delete(vec![id]),
+                                                true,
+                                                window,
+                                                cx,
+                                            );
                                         },
                                     )),
                                 )
@@ -2677,6 +2765,8 @@ impl Render for Workspace {
                 }),
             )
             .on_action(cx.listener(|this, _: &Submit, window, cx| this.submit(window, cx)))
+            .on_action(cx.listener(|this, _: &Undo, window, cx| this.undo_step(false, window, cx)))
+            .on_action(cx.listener(|this, _: &Redo, window, cx| this.undo_step(true, window, cx)))
             .on_action(cx.listener(|this, _: &Dismiss, window, cx| {
                 if this.chat_open && this.chat.read(cx).is_running() {
                     this.chat.update(cx, |chat, cx| chat.cancel(cx));
@@ -2993,7 +3083,8 @@ impl Render for Workspace {
                                         .on_click(
                                             cx.listener(move |this, _, window, cx| {
                                                 this.change_deletion(
-                                                    Deletion::Restore(id),
+                                                    Deletion::Restore(vec![id]),
+                                                    true,
                                                     window,
                                                     cx,
                                                 );
