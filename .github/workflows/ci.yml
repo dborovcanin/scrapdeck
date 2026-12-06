@@ -1,0 +1,48 @@
+name: Linux CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  linux:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libfontconfig-dev libxcb1-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev
+          rustup toolchain install --profile minimal --no-self-update
+
+      - name: Build and stage the Linux install
+        run: make install PREFIX=/usr DESTDIR="$RUNNER_TEMP/scrapdeck-stage"
+
+      - name: Run tests
+        run: cargo test --locked --workspace --release
+
+      - name: Check and package the staged install
+        run: |
+          stage="$RUNNER_TEMP/scrapdeck-stage"
+          "$stage/usr/bin/scrapdeck" --help
+          "$stage/usr/bin/scrapdeck-capture" --help
+          tar -C "$stage" -czf "$RUNNER_TEMP/scrapdeck-linux-x86_64.tar.gz" usr
+
+      - name: Upload the Linux build
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: scrapdeck-linux-x86_64
+          path: ${{ runner.temp }}/scrapdeck-linux-x86_64.tar.gz
+          if-no-files-found: error
