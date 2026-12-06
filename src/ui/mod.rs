@@ -186,7 +186,7 @@ struct PanGesture {
 
 struct DragPreview {
     face: Option<(Card, Option<PathBuf>)>,
-    related: Vec<(Point<Pixels>, bool)>,
+    related: Vec<(Uuid, Point<Pixels>, bool)>,
     selected: bool,
     viewport: Rc<Cell<Bounds<Pixels>>>,
     zoom: f32,
@@ -210,19 +210,7 @@ impl Render for DragPreview {
         let natural = window.mouse_position() - self.offset;
         let viewport = bounds.origin - (window.mouse_position() - self.cursor_offset);
         let position = clamp_drag(natural, bounds, card_size(self.zoom)) - bounds.origin;
-        let size = card_size(self.zoom);
-        let related: Vec<_> = self
-            .related
-            .iter()
-            .filter_map(|&(peer, outgoing)| {
-                let (source, target) = if outgoing {
-                    (position, peer)
-                } else {
-                    (peer, position)
-                };
-                diagram::simple_route(Bounds::new(source, size), Bounds::new(target, size))
-            })
-            .collect();
+        let related = diagram::drag_routes((self.id, position), &self.related, self.zoom);
         let color = cx.theme().colors.muted_foreground.opacity(0.82);
         div().relative().child(
             div()
@@ -1958,6 +1946,7 @@ impl Workspace {
                                         .iter()
                                         .find(|card| card.id == peer)?;
                                     Some((
+                                        peer.id,
                                         offset + point(px(peer.x * zoom), px(peer.y * zoom)),
                                         outgoing,
                                     ))

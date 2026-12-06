@@ -128,15 +128,37 @@ fn route_links(blocks: &[(Uuid, f32, f32)], links: &[(Uuid, Uuid)]) -> Vec<Optio
         .collect()
 }
 
-pub(super) fn simple_route(
-    source: Bounds<Pixels>,
-    target: Bounds<Pixels>,
-) -> Option<Vec<Point<Pixels>>> {
-    if source.origin == target.origin {
-        return None;
-    }
-    let (start, end) = facing_sides(source, target);
-    Some(route(source, target, start, end, [px(0.); 2], std::iter::empty()).points)
+/// Routes the links of a block being dragged, spreading links that share a side like the canvas
+/// does. Positions are in screen pixels at `zoom`; each peer is `(id, position, outgoing)`.
+pub(super) fn drag_routes(
+    moving: (Uuid, Point<Pixels>),
+    peers: &[(Uuid, Point<Pixels>, bool)],
+    zoom: f32,
+) -> Vec<Vec<Point<Pixels>>> {
+    let world =
+        |position: Point<Pixels>| (f32::from(position.x) / zoom, f32::from(position.y) / zoom);
+    let blocks: Vec<_> = std::iter::once(moving)
+        .chain(peers.iter().map(|&(id, position, _)| (id, position)))
+        .map(|(id, position)| {
+            let (x, y) = world(position);
+            (id, x, y)
+        })
+        .collect();
+    let links: Vec<_> = peers
+        .iter()
+        .map(|&(peer, _, outgoing)| {
+            if outgoing {
+                (moving.0, peer)
+            } else {
+                (peer, moving.0)
+            }
+        })
+        .collect();
+    route_links(&blocks, &links)
+        .into_iter()
+        .flatten()
+        .map(|route| route.points.into_iter().map(|point| point * zoom).collect())
+        .collect()
 }
 
 fn facing_sides(from: Bounds<Pixels>, to: Bounds<Pixels>) -> (Side, Side) {
@@ -342,6 +364,25 @@ fn intersects(a: Point<Pixels>, b: Point<Pixels>, rect: Bounds<Pixels>) -> bool 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dragged_links_on_one_side_keep_separate_lanes() {
+        let moving = (Uuid::from_u128(1), point(px(300.), px(400.)));
+        // Two blocks above, both linking into the dragged block's top edge.
+        let peers = [
+            (Uuid::from_u128(2), point(px(40.), px(0.)), false),
+            (Uuid::from_u128(3), point(px(560.), px(0.)), true),
+        ];
+        for zoom in [1., 0.5] {
+            let scaled = (moving.0, moving.1 * zoom);
+            let peers = peers.map(|(id, at, outgoing)| (id, at * zoom, outgoing));
+            let routes = drag_routes(scaled, &peers, zoom);
+            assert_eq!(routes.len(), 2);
+            let ends = [*routes[0].last().unwrap(), *routes[1].first().unwrap()];
+            assert!(ends[0].x != ends[1].x, "{ends:?}");
+            assert!(ends.iter().all(|end| end.y == px(400.) * zoom), "{ends:?}");
+        }
+    }
 
     #[test]
     fn routes_around_a_block_and_keeps_the_arrow_attached() {
