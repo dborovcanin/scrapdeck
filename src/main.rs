@@ -64,7 +64,9 @@ fn run() -> Result<()> {
     };
     let startup_error = Rc::new(RefCell::new(None));
     let error_slot = startup_error.clone();
-    let app = gpui_platform::application().with_quit_mode(QuitMode::Explicit);
+    let app = gpui_platform::application()
+        .with_assets(ui::Assets)
+        .with_quit_mode(QuitMode::Explicit);
     app.run(move |cx| {
         if service && cx.primary_display().is_none() {
             error_slot.replace(Some(anyhow::anyhow!(

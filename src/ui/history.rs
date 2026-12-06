@@ -1,4 +1,4 @@
-use super::{Capture, Panel, Workspace, button, clipboard_text};
+use super::{Capture, IconName, Panel, Workspace, button, clipboard_text, icon_button};
 use chrono::{DateTime, Local, Utc};
 use gpui::prelude::*;
 use gpui::*;
@@ -394,7 +394,14 @@ impl Workspace {
                     .border_b_1()
                     .border_color(colors.border)
                     .child(
-                        button(cx, "back-to-workspace", "Workspace", false).on_click(
+                        icon_button(
+                            cx,
+                            "back-to-workspace",
+                            IconName::ArrowLeft,
+                            "Workspace",
+                            false,
+                        )
+                        .on_click(
                             cx.listener(|this, _, window, cx| this.close_history(window, cx)),
                         ),
                     )
@@ -434,12 +441,13 @@ impl Workspace {
                                     },
                                 )),
                             )
-                            .child(button(cx, "clear-history", "Clear", false).on_click(
-                                cx.listener(|this, _, _, cx| {
-                                    this.history.clear_confirmation = true;
-                                    cx.notify();
-                                }),
-                            ))
+                            .child(
+                                icon_button(cx, "clear-history", IconName::Trash, "Clear", false)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.history.clear_confirmation = true;
+                                        cx.notify();
+                                    })),
+                            )
                     }),
             )
             .child(
@@ -456,11 +464,10 @@ impl Workspace {
                             .child(Input::new(&history.query).w_full()),
                     )
                     .child(
-                        button(cx, "refresh-history", "Refresh", false).on_click(cx.listener(
-                            |this, _, window, cx| {
+                        icon_button(cx, "refresh-history", IconName::RefreshCw, "Refresh", false)
+                            .on_click(cx.listener(|this, _, window, cx| {
                                 this.load_history(None, Duration::ZERO, window, cx)
-                            },
-                        )),
+                            })),
                     ),
             )
             .when(history.clear_confirmation, |body| {
@@ -534,13 +541,20 @@ impl Workspace {
                                 }),
                         )
                         .when(stopped, |list| {
-                            list.child(div().child(
-                                button(cx, "start-capture", "Start recording", true).on_click(
-                                    cx.listener(|this, _, window, cx| {
-                                        this.start_capture(window, cx)
-                                    }),
+                            list.child(
+                                div().child(
+                                    icon_button(
+                                        cx,
+                                        "start-capture",
+                                        IconName::CircleDot,
+                                        "Start recording",
+                                        true,
+                                    )
+                                    .on_click(cx.listener(
+                                        |this, _, window, cx| this.start_capture(window, cx),
+                                    )),
                                 ),
-                            ))
+                            )
                         })
                     })
                     .children(history.entries.iter().enumerate().map(|(index, entry)| {
@@ -613,22 +627,23 @@ impl Workspace {
                                     ),
                             )
                             .child(
-                                button(cx, "copy-entry", "Copy", false).on_click(cx.listener(
-                                    move |this, _, window, cx| {
+                                icon_button(cx, "copy-entry", IconName::Copy, "Copy", false)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
                                         this.change_history(Command::Restore { id }, window, cx)
-                                    },
-                                )),
+                                    })),
                             )
                             .child(
-                                button(cx, "save-entry", "Save", false).on_click(cx.listener(
-                                    move |this, _, window, cx| this.save_history(id, window, cx),
-                                )),
+                                icon_button(cx, "save-entry", IconName::Download, "Save", false)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.save_history(id, window, cx)
+                                    })),
                             )
-                            .child(button(cx, "delete-entry", "Delete", false).on_click(
-                                cx.listener(move |this, _, window, cx| {
-                                    this.change_history(Command::Delete { id }, window, cx)
-                                }),
-                            ))
+                            .child(
+                                icon_button(cx, "delete-entry", IconName::Trash, "Delete", false)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.change_history(Command::Delete { id }, window, cx)
+                                    })),
+                            )
                     }))
                     .when_some(history.next.filter(|_| !history.busy), |list, before| {
                         list.child(

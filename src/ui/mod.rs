@@ -1,11 +1,15 @@
 mod chat;
 mod diagram;
 mod favorites;
+mod icons;
 
 #[cfg(target_os = "linux")]
 mod history;
 mod search;
 mod writer;
+
+pub use icons::Assets;
+use icons::{IconName, bare_icon_button, icon_button};
 
 use crate::{
     store::{self, BlockLink, Card, Content, Event, MAX_ZOOM, MIN_ZOOM, Space, Store, Timestamp},
@@ -16,7 +20,7 @@ use chrono::{Local, Utc};
 use gpui::prelude::*;
 use gpui::*;
 use gpui_component::{
-    ActiveTheme as _, IndexPath, Sizable as _,
+    ActiveTheme as _, Icon, IndexPath, Sizable as _,
     button::{Button, ButtonVariants as _},
     input::{Input, InputState, Textarea, TextareaState},
     menu::{ContextMenuExt, PopupMenuItem},
@@ -1449,35 +1453,31 @@ impl Workspace {
             .gap_1()
             .flex_shrink_0()
             .child(
-                button(cx, "pan-canvas", "Pan", self.pan_mode)
+                icon_button(cx, "pan-canvas", IconName::Hand, "Pan", self.pan_mode)
                     .on_click(cx.listener(|this, _, window, cx| this.toggle_pan(window, cx))),
             )
             .child(
-                button(cx, "fit-canvas", "Fit", false)
+                icon_button(cx, "fit-canvas", IconName::Maximize, "Fit", false)
                     .on_click(cx.listener(|this, _, _, cx| this.fit_canvas(cx))),
             )
             .children(
                 [
-                    ("zoom-out", "−".to_owned(), "Zoom out", zoom / 1.25),
-                    (
-                        "zoom-reset",
-                        format!("{:.0}%", zoom * 100.),
-                        "Reset zoom",
-                        1.,
-                    ),
-                    ("zoom-in", "+".to_owned(), "Zoom in", zoom * 1.25),
+                    ("zoom-out", Some(IconName::Minus), "Zoom out", zoom / 1.25),
+                    ("zoom-reset", None, "Reset zoom", 1.),
+                    ("zoom-in", Some(IconName::Plus), "Zoom in", zoom * 1.25),
                 ]
                 .into_iter()
-                .map(|(id, label, hint, next)| {
-                    Button::new(id)
-                        .ghost()
-                        .small()
-                        .label(label)
-                        .tooltip(hint)
-                        .accessibility_label(hint)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.zoom_canvas(next, this.viewport.get().center(), cx);
-                        }))
+                .map(|(id, icon, hint, next)| {
+                    let button = Button::new(id).ghost().small();
+                    match icon {
+                        Some(icon) => button.icon(icon),
+                        None => button.label(format!("{:.0}%", zoom * 100.)),
+                    }
+                    .tooltip(hint)
+                    .accessibility_label(hint)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.zoom_canvas(next, this.viewport.get().center(), cx);
+                    }))
                 }),
             )
     }
@@ -1882,9 +1882,8 @@ impl Workspace {
                         .absolute()
                         .bottom(px(5. * zoom))
                         .right(px(8. * zoom))
-                        .text_size(px((13. * zoom).max(9.)))
                         .text_color(colors.primary)
-                        .child("★"),
+                        .child(Icon::new(IconName::StarFill).size(px((14. * zoom).max(10.)))),
                 )
             })
             .on_click(cx.listener(move |this, _, window, cx| this.select_card(id, window, cx)))
@@ -1907,7 +1906,7 @@ impl Workspace {
                                 .small()
                                 .size(px((24. * zoom).max(14.)))
                                 .p_0()
-                                .label("ⓘ")
+                                .icon(IconName::Info)
                                 .accessibility_label("Block info")
                                 .tooltip("Block info")
                                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -2196,11 +2195,11 @@ impl Workspace {
                     .mb_4()
                     .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
                     .child(
-                        button(cx, "close-panel", "Close", false).on_click(cx.listener(
-                            |this, _, window, cx| {
+                        bare_icon_button(cx, "close-panel", IconName::Close, false).on_click(
+                            cx.listener(|this, _, window, cx| {
                                 this.set_panel(Panel::Closed, window, cx);
-                            },
-                        )),
+                            }),
+                        ),
                     ),
             );
         match self.panel {
@@ -2290,29 +2289,36 @@ impl Workspace {
             }
             Panel::Card(id) => {
                 if let Some(card) = self.space().cards.iter().find(|card| card.id == id) {
-                    let action = match card.content {
-                        Content::Text { .. } => "Copy text",
-                        Content::Link { .. } => "Open link",
-                        Content::File { .. } => "Open attachment",
+                    let (icon, action) = match card.content {
+                        Content::Text { .. } => (IconName::Copy, "Copy text"),
+                        Content::Link { .. } => (IconName::ExternalLink, "Open link"),
+                        Content::File { .. } => (IconName::ExternalLink, "Open attachment"),
                     };
+                    let favorite = self.is_favorite(id);
                     let card_actions = div()
                         .mt_2()
                         .flex()
+                        .flex_wrap()
                         .gap_2()
                         .child(
-                            button(cx, "open-card", action, false)
+                            icon_button(cx, "open-card", icon, action, false)
                                 .on_click(cx.listener(move |this, _, _, cx| this.open(id, cx))),
                         )
                         .child(
-                            button(
+                            icon_button(
                                 cx,
                                 "favorite-card",
-                                if self.is_favorite(id) {
-                                    "★ Favorite"
+                                if favorite {
+                                    IconName::StarFill
                                 } else {
-                                    "☆ Favorite"
+                                    IconName::Star
                                 },
-                                self.is_favorite(id),
+                                if favorite {
+                                    "Favorite"
+                                } else {
+                                    "Add to favorites"
+                                },
+                                false,
                             )
                             .on_click(
                                 cx.listener(move |this, _, _, cx| this.toggle_favorite(id, cx)),
@@ -2322,11 +2328,19 @@ impl Workspace {
                             !self.changing_deletion && !self.saving_annotation,
                             |actions| {
                                 actions.child(
-                                    button(cx, "delete-block", "Delete block", false)
-                                        .text_color(colors.danger)
-                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                    icon_button(
+                                        cx,
+                                        "delete-block",
+                                        IconName::Trash,
+                                        "Delete block",
+                                        false,
+                                    )
+                                    .text_color(colors.danger)
+                                    .on_click(cx.listener(
+                                        move |this, _, window, cx| {
                                             this.change_deletion(Deletion::Delete(id), window, cx);
-                                        })),
+                                        },
+                                    )),
                                 )
                             },
                         );
@@ -2481,7 +2495,7 @@ impl Workspace {
                     .font_weight(FontWeight::MEDIUM)
                     .child("Links")
                     .child(
-                        button(cx, "link-to", "Link to…", false)
+                        icon_button(cx, "link-to", IconName::Link, "Link to…", false)
                             .text_xs()
                             .py_0p5()
                             .on_click(cx.listener(move |this, _, window, cx| {
@@ -2537,8 +2551,14 @@ impl Render for Workspace {
             return self.render_history(cx).into_any_element();
         }
         #[cfg(target_os = "linux")]
-        let history_button = button(cx, "open-history", "Clipboard history", false)
-            .on_click(cx.listener(|this, _, window, cx| this.open_history(window, cx)));
+        let history_button = icon_button(
+            cx,
+            "open-history",
+            IconName::ClipboardList,
+            "Clipboard history",
+            false,
+        )
+        .on_click(cx.listener(|this, _, window, cx| this.open_history(window, cx)));
         let colors = cx.theme().colors;
         let count = self.space().cards.len();
         let timeline = self.timeline.is_some();
@@ -2620,16 +2640,18 @@ impl Render for Workspace {
                             ),
                     )
                     .child(
-                        button(cx, "open-search", "Search", false)
-                            .flex()
-                            .justify_between()
-                            .child(div().text_xs().text_color(colors.muted_foreground).child(
-                                if cfg!(target_os = "macos") {
-                                    "⌘K"
-                                } else {
-                                    "Ctrl K"
-                                },
-                            ))
+                        icon_button(cx, "open-search", IconName::Search, "Search", false)
+                            .child(
+                                div()
+                                    .ml_auto()
+                                    .text_xs()
+                                    .text_color(colors.muted_foreground)
+                                    .child(if cfg!(target_os = "macos") {
+                                        "⌘K"
+                                    } else {
+                                        "Ctrl K"
+                                    }),
+                            )
                             .on_click(
                                 cx.listener(|this, _, window, cx| this.open_search(window, cx)),
                             ),
@@ -2649,11 +2671,13 @@ impl Render for Workspace {
                             .text_sm()
                             .text_color(colors.muted_foreground)
                             .child("Spaces")
-                            .child(button(cx, "new-space", "+", false).on_click(cx.listener(
-                                |this, _, window, cx| {
-                                    this.set_panel(Panel::Space, window, cx);
-                                },
-                            ))),
+                            .child(
+                                bare_icon_button(cx, "new-space", IconName::Plus, false).on_click(
+                                    cx.listener(|this, _, window, cx| {
+                                        this.set_panel(Panel::Space, window, cx);
+                                    }),
+                                ),
+                            ),
                     )
                     .child(
                         div()
@@ -2711,9 +2735,14 @@ impl Render for Workspace {
                                     .gap_2()
                                     .flex_shrink_0()
                                     .child(
-                                        button(
+                                        icon_button(
                                             cx,
                                             "timeline",
+                                            if timeline {
+                                                IconName::LayoutDashboard
+                                            } else {
+                                                IconName::Timeline
+                                            },
                                             if timeline { "Canvas" } else { "Timeline" },
                                             false,
                                         )
@@ -2733,10 +2762,11 @@ impl Render for Workspace {
                                         ),
                                     )
                                     .child(
-                                        button(
+                                        icon_button(
                                             cx,
                                             "chat",
-                                            if self.chat_open { "Canvas" } else { "Chat" },
+                                            IconName::MessageSquare,
+                                            "Chat",
                                             self.chat_open,
                                         )
                                         .on_click(
@@ -2745,17 +2775,48 @@ impl Render for Workspace {
                                             }),
                                         ),
                                     )
-                                    .child(button(cx, "attach", "Attach", false).on_click(
-                                        cx.listener(|this, _, window, cx| this.choose(window, cx)),
-                                    ))
-                                    .child(button(cx, "paste", "Paste", false).on_click(
-                                        cx.listener(|this, _, window, cx| this.paste(window, cx)),
-                                    ))
-                                    .child(button(cx, "compose", "New text", true).on_click(
-                                        cx.listener(|this, _, window, cx| {
-                                            this.set_panel(Panel::Write, window, cx)
-                                        }),
-                                    )),
+                                    .child(
+                                        icon_button(
+                                            cx,
+                                            "attach",
+                                            IconName::Paperclip,
+                                            "Attach",
+                                            false,
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, window, cx| {
+                                                this.choose(window, cx)
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        icon_button(
+                                            cx,
+                                            "paste",
+                                            IconName::ClipboardPaste,
+                                            "Paste",
+                                            false,
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, window, cx| {
+                                                this.paste(window, cx)
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        icon_button(
+                                            cx,
+                                            "compose",
+                                            IconName::Plus,
+                                            "New text",
+                                            true,
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, window, cx| {
+                                                this.set_panel(Panel::Write, window, cx)
+                                            }),
+                                        ),
+                                    ),
                             ),
                     )
                     .child(
@@ -2811,17 +2872,25 @@ impl Render for Workspace {
                                     .filter(|_| !self.changing_deletion && !self.saving_annotation),
                                 |bar, id| {
                                     bar.child(
-                                        button(cx, "undo-delete", "Undo delete", false)
-                                            .flex_shrink_0()
-                                            .py_0p5()
-                                            .text_xs()
-                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                        icon_button(
+                                            cx,
+                                            "undo-delete",
+                                            IconName::Undo2,
+                                            "Undo delete",
+                                            false,
+                                        )
+                                        .flex_shrink_0()
+                                        .py_0p5()
+                                        .text_xs()
+                                        .on_click(
+                                            cx.listener(move |this, _, window, cx| {
                                                 this.change_deletion(
                                                     Deletion::Restore(id),
                                                     window,
                                                     cx,
                                                 );
-                                            })),
+                                            }),
+                                        ),
                                     )
                                 },
                             )
@@ -3083,6 +3152,10 @@ fn button(
     label: impl Into<SharedString>,
     primary: bool,
 ) -> Stateful<Div> {
+    button_frame(cx, id, primary).child(label.into())
+}
+
+fn button_frame(cx: &App, id: impl Into<ElementId>, primary: bool) -> Stateful<Div> {
     let colors = cx.theme().colors;
     div()
         .id(id)
@@ -3109,7 +3182,6 @@ fn button(
                 colors.border
             })
         })
-        .child(label.into())
 }
 
 fn timeline_preview(text: &str) -> String {

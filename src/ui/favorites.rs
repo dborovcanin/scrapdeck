@@ -1,10 +1,10 @@
 //! Starred blocks. The sidebar lists them across canvases; a click jumps to the block.
 
-use super::{Panel, Workspace, excerpt};
+use super::{IconName, Panel, Workspace, excerpt};
 use gpui::prelude::*;
 use gpui::*;
 use gpui_component::{
-    ActiveTheme as _,
+    ActiveTheme as _, Icon,
     menu::{ContextMenuExt, PopupMenuItem},
 };
 use uuid::Uuid;
@@ -123,9 +123,13 @@ impl Workspace {
                 .gap_1()
                 .child(
                     div()
+                        .flex()
+                        .items_center()
+                        .gap_1p5()
                         .px_2()
                         .text_sm()
                         .text_color(colors.muted_foreground)
+                        .child(Icon::new(IconName::Star).size_3p5())
                         .child("Favorites"),
                 )
                 .child(
