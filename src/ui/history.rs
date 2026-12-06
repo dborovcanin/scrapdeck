@@ -1,5 +1,5 @@
 use super::{Capture, IconName, Workspace, button, clipboard_text, icon_button};
-use crate::store::{Card, Store};
+use crate::store::Store;
 use chrono::{DateTime, Local, Utc};
 use gpui::prelude::*;
 use gpui::*;
@@ -109,16 +109,9 @@ fn append(store: &Store, entries: Vec<Capture>) -> anyhow::Result<String> {
         .unwrap_or(&spaces[0]);
     for entry in entries {
         let id = uuid::Uuid::new_v4();
-        let (x, y) = store.append_position(space.id)?;
-        let card = Card {
-            id,
-            captured_at: Utc::now(),
-            content: entry.into_content(store, id)?,
-            annotations: Vec::new(),
-            x,
-            y,
-        };
-        store.save(space.id, &card)?;
+        let at = Utc::now();
+        let content = entry.into_content(store, id)?;
+        store.append(space.id, id, at, content, None)?;
     }
     Ok(space.name.clone())
 }

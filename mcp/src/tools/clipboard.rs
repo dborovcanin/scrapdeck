@@ -3,7 +3,7 @@
 use super::{Server, Spec};
 use anyhow::{Context, Result, bail};
 use scrapdeck_capture::{Command, Reply, exchange, file_paths, request};
-use scrapdeck_core::store::{Card, Content};
+use scrapdeck_core::store::Content;
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -63,16 +63,13 @@ pub fn call(server: &Server, name: &str, args: &Value) -> Result<Value> {
                 )?,
                 _ => bail!("Unexpected reply from the clipboard service"),
             };
-            let (x, y) = store.append_position(canvas)?;
-            let card = Card {
+            store.append(
+                canvas,
                 id,
-                captured_at: std::time::SystemTime::now().into(),
+                std::time::SystemTime::now().into(),
                 content,
-                annotations: Vec::new(),
-                x,
-                y,
-            };
-            store.save(canvas, &card)?;
+                None,
+            )?;
             server.changed();
             Ok(json!({"block": id, "canvas": canvas}))
         }

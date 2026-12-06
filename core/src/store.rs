@@ -1,7 +1,7 @@
 use crate::schema;
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -398,6 +398,12 @@ impl Store {
     pub fn save(&self, space: Uuid, card: &Card) -> Result<()> {
         let mut db = self.db.lock().unwrap();
         let tx = db.transaction()?;
+        Self::insert_card(&tx, space, card)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    fn insert_card(tx: &Connection, space: Uuid, card: &Card) -> Result<()> {
         let key = match &card.content {
             Content::File { key, .. } => Some(key),
             _ => None,
@@ -416,46 +422,62 @@ impl Store {
             ],
         )?;
         event(
-            &tx,
+            tx,
             space,
             card.id,
             card.captured_at,
             EventKind::Captured,
             "Captured",
         )?;
-        tx.commit()?;
         Ok(())
     }
 
-    /// A free spot below the canvas's lowest block, for blocks added outside the canvas view.
-    pub fn append_position(&self, space: Uuid) -> Result<(f32, f32)> {
-        Ok(self.reader.lock().unwrap().query_row(
+    /// Inserts a block below the existing blocks. Reserve the position and write the
+    /// block and its optional annotation under the same SQLite write lock.
+    pub fn append(
+        &self,
+        space: Uuid,
+        id: Uuid,
+        captured_at: Timestamp,
+        content: Content,
+        annotation: Option<String>,
+    ) -> Result<Card> {
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (x, y) = tx.query_row(
             "SELECT coalesce(min(x), ?2), coalesce(max(y) + ?3, ?2) FROM cards
              WHERE space = ?1 AND deleted_seq IS NULL",
             params![space.to_string(), BLOCK_GAP, BLOCK_HEIGHT + BLOCK_GAP],
             |row| Ok((row.get(0)?, row.get(1)?)),
-        )?)
+        )?;
+        let mut card = Card {
+            id,
+            captured_at,
+            content,
+            annotations: Vec::new(),
+            x,
+            y,
+        };
+        Self::insert_card(&tx, space, &card)?;
+        if let Some(note) = annotation.filter(|note| !note.trim().is_empty()) {
+            card.annotations
+                .push(Self::write_annotation(&tx, space, id, None, note)?);
+        }
+        tx.commit()?;
+        Ok(card)
     }
 
     /// Adds a text or link block below the existing blocks, for agents and scripts.
     pub fn add_text(&self, space: Uuid, text: String, annotation: Option<String>) -> Result<Card> {
         anyhow::ensure!(!text.trim().is_empty(), "Enter some text.");
         anyhow::ensure!(text.len() <= 1024 * 1024, "Text is larger than 1 MiB.");
-        let (x, y) = self.append_position(space)?;
-        let mut card = Card {
-            id: Uuid::new_v4(),
-            captured_at: Utc::now(),
-            content: Content::text(text),
-            annotations: Vec::new(),
-            x,
-            y,
-        };
-        self.save(space, &card)?;
-        if let Some(note) = annotation.filter(|note| !note.trim().is_empty()) {
-            card.annotations
-                .push(self.save_annotation(space, card.id, None, note)?);
-        }
-        Ok(card)
+        self.append(
+            space,
+            Uuid::new_v4(),
+            Utc::now(),
+            Content::text(text),
+            annotation,
+        )
     }
 
     pub fn save_annotation(
@@ -468,6 +490,18 @@ impl Store {
         anyhow::ensure!(!text.trim().is_empty(), "Enter an annotation.");
         let mut db = self.db.lock().unwrap();
         let tx = db.transaction()?;
+        let annotation = Self::write_annotation(&tx, space, card, annotation_id, text)?;
+        tx.commit()?;
+        Ok(annotation)
+    }
+
+    fn write_annotation(
+        tx: &Connection,
+        space: Uuid,
+        card: Uuid,
+        annotation_id: Option<i64>,
+        text: String,
+    ) -> Result<Annotation> {
         let id = if let Some(id) = annotation_id {
             let previous: String = tx.query_row(
                 "SELECT annotations.body FROM annotations JOIN cards ON cards.id = annotations.card
@@ -493,8 +527,7 @@ impl Store {
             anyhow::ensure!(inserted == 1, "This capture is no longer in the canvas.");
             tx.last_insert_rowid()
         };
-        event(&tx, space, card, Utc::now(), EventKind::Annotated, &text)?;
-        tx.commit()?;
+        event(tx, space, card, Utc::now(), EventKind::Annotated, &text)?;
         Ok(Annotation { id, body: text })
     }
 
@@ -1151,4 +1184,42 @@ mod tests {
         assert!(events[2].is_capture());
         Ok(())
     }
+}
+#[test]
+fn concurrent_appends_get_distinct_positions() -> Result<()> {
+    let library = tempfile::tempdir()?;
+    let first = Store::open(library.path().to_owned())?;
+    let second = Store::open(library.path().to_owned())?;
+    let space = first.create("Inbox".into())?.id;
+    let start = std::sync::Barrier::new(2);
+    let (a, b) = std::thread::scope(|scope| {
+        let a = scope.spawn(|| {
+            start.wait();
+            first.add_text(space, "first".into(), None)
+        });
+        start.wait();
+        let b = second.add_text(space, "second".into(), None);
+        (a.join().unwrap(), b)
+    });
+    assert_eq!((a?.y - b?.y).abs(), BLOCK_HEIGHT + BLOCK_GAP);
+    Ok(())
+}
+
+#[test]
+fn failed_annotation_rolls_back_appended_card_and_event() -> Result<()> {
+    let library = tempfile::tempdir()?;
+    let store = Store::open(library.path().to_owned())?;
+    let space = store.create("Inbox".into())?.id;
+    store.db.lock().unwrap().execute_batch(
+        "CREATE TRIGGER reject_annotation BEFORE INSERT ON annotations
+             BEGIN SELECT RAISE(ABORT, 'annotation failed'); END;",
+    )?;
+    assert!(
+        store
+            .add_text(space, "note".into(), Some("annotation".into()))
+            .is_err()
+    );
+    assert!(store.load()?[0].cards.is_empty());
+    assert!(store.timeline(space)?.is_empty());
+    Ok(())
 }
