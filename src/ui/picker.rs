@@ -13,8 +13,8 @@ use gpui_component::{
     input::{Input, InputEvent, InputState},
     scroll::{Scrollbar, ScrollbarMode},
 };
-use scrapdeck_capture::{Command, Entry, Kind, Reply, exchange, request};
-use std::{rc::Rc, sync::Arc, time::Duration};
+use scrapdeck_capture::{Command, Entry, Kind, PAGE_SIZE, Reply, exchange, request};
+use std::{ops::Range, rc::Rc, sync::Arc, time::Duration};
 
 /// What the picker asks of the last open canvas.
 pub enum ToCanvas {
@@ -38,6 +38,10 @@ enum Preview {
 pub struct Picker {
     query: Entity<InputState>,
     entries: Vec<Entry>,
+    /// How many entries match the search, loaded or not. The list and its scrollbar are this
+    /// long from the first page, and rows not loaded yet show as placeholders.
+    total: usize,
+    /// Where the next page starts. `None` while a page loads and once every entry has loaded.
     next: Option<i64>,
     selected: usize,
     generation: u64,
@@ -47,7 +51,7 @@ pub struct Picker {
     message: Option<String>,
     /// Confirms an entry added to a canvas while the picker stays open.
     notice: Option<String>,
-    scroll: ScrollHandle,
+    scroll: UniformListScrollHandle,
     save: SaveEntry,
     /// Catches the delete keys before the search field's own bindings take them.
     _delete_keys: Subscription,
@@ -102,7 +106,7 @@ impl Picker {
         let query = cx.new(|cx| InputState::new(window, cx).placeholder("Search clipboard"));
         cx.subscribe_in(&query, window, |this, _, event, window, cx| {
             if matches!(event, InputEvent::Change) {
-                this.load(None, window, cx);
+                this.load(None, PAGE_SIZE, window, cx);
             }
         })
         .detach();
@@ -140,6 +144,7 @@ impl Picker {
         let mut picker = Self {
             query,
             entries: Vec::new(),
+            total: 0,
             next: None,
             selected: 0,
             generation: 0,
@@ -148,19 +153,54 @@ impl Picker {
             changing: false,
             message: None,
             notice: None,
-            scroll: ScrollHandle::new(),
+            scroll: UniformListScrollHandle::new(),
             save,
             _delete_keys: delete_keys,
         };
-        picker.load(None, window, cx);
+        picker.load(None, PAGE_SIZE, window, cx);
         picker
     }
 
-    fn load(&mut self, before: Option<i64>, window: &mut Window, cx: &mut Context<Self>) {
+    /// Loads pages from `before`, or a new search from the start, until `target` entries are
+    /// loaded or none are left.
+    fn load(
+        &mut self,
+        before: Option<i64>,
+        target: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.generation += 1;
         let generation = self.generation;
         let query = self.query.read(cx).value().to_string();
-        let task = cx.background_spawn(async move { request(Command::List { query, before }) });
+        let loaded = if before.is_some() {
+            self.entries.len()
+        } else {
+            0
+        };
+        let task = cx.background_spawn(async move {
+            let (mut entries, mut next, mut total) = (Vec::new(), before, None);
+            loop {
+                let Reply::Page {
+                    entries: page,
+                    next_before,
+                    total: matching,
+                    ..
+                } = request(Command::List {
+                    query: query.clone(),
+                    before: next,
+                })?
+                else {
+                    anyhow::bail!("Unexpected reply from the clipboard service");
+                };
+                entries.extend(page);
+                next = next_before;
+                total = total.or(matching);
+                if next.is_none() || loaded + entries.len() >= target {
+                    return anyhow::Ok((entries, next, total));
+                }
+            }
+        });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |this, window, cx| {
@@ -168,23 +208,24 @@ impl Picker {
                     return;
                 }
                 match result {
-                    Ok(Reply::Page {
-                        entries,
-                        next_before,
-                        ..
-                    }) => {
+                    Ok((entries, next, total)) => {
                         if before.is_none() {
                             this.entries.clear();
                             this.selected = 0;
-                            this.scroll.scroll_to_item(0);
+                            this.scroll.scroll_to_item(0, ScrollStrategy::Top);
                         }
                         this.entries.extend(entries);
-                        this.next = next_before;
+                        this.next = next;
+                        // A service without totals grows the list one page at a time.
+                        let known = this.entries.len() + usize::from(next.is_some());
+                        this.total = match (next, total) {
+                            (None, _) => this.entries.len(),
+                            (Some(_), Some(total)) => total.max(known),
+                            (Some(_), None) if before.is_none() => known,
+                            (Some(_), None) => this.total.max(known),
+                        };
                         this.message = None;
                         this.load_preview(window, cx);
-                    }
-                    Ok(_) => {
-                        this.message = Some("Unexpected reply from the clipboard service".into())
                     }
                     Err(error) => {
                         this.message = Some(format!(
@@ -194,26 +235,17 @@ impl Picker {
                 }
                 cx.notify();
             });
-            // Keep loading while the list is too short to reach its end by scrolling.
-            cx.background_executor()
-                .timer(super::history::LAYOUT_DELAY)
-                .await;
-            let _ = this.update_in(cx, |this, window, cx| this.load_more(window, cx));
         })
         .detach();
     }
 
-    /// Loads the next page when the list is scrolled near its end, or too short to scroll.
-    fn load_more(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if super::history::near_end(&self.scroll)
+    /// Loads more entries when rows up to `end` are wanted but not loaded yet.
+    fn load_through(&mut self, end: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if end > self.entries.len()
             && let Some(before) = self.next.take()
         {
-            self.load(Some(before), window, cx);
+            self.load(Some(before), end + PAGE_SIZE, window, cx);
         }
-    }
-
-    fn scrolled(&mut self, _: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
-        self.load_more(window, cx);
     }
 
     /// Loads the selected entry's full text or image after a short pause, so holding an arrow
@@ -262,13 +294,11 @@ impl Picker {
 
     fn select(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if index >= self.entries.len() {
-            if let Some(before) = self.next.take() {
-                self.load(Some(before), window, cx);
-            }
+            self.load_through(index + 1, window, cx);
             return;
         }
         self.selected = index;
-        self.scroll.scroll_to_item(index);
+        self.scroll.scroll_to_item(index, ScrollStrategy::Nearest);
         self.load_preview(window, cx);
         cx.notify();
     }
@@ -304,11 +334,12 @@ impl Picker {
                     Ok(_) if copy => window.remove_window(),
                     Ok(_) => {
                         // Keep the loaded pages and the place in the list.
+                        let before = this.entries.len();
                         this.entries.retain(|entry| entry.id != id);
+                        this.total -= before - this.entries.len();
                         this.selected = this.selected.min(this.entries.len().saturating_sub(1));
                         this.preview = None;
                         this.load_preview(window, cx);
-                        this.load_more(window, cx);
                     }
                     Err(error) => this.message = Some(error.to_string()),
                 }
@@ -406,6 +437,83 @@ impl Picker {
     }
 }
 
+impl Picker {
+    /// A row of the list. Rows not loaded yet keep the same height, blank.
+    fn row(&self, index: usize, cx: &mut Context<Self>) -> Stateful<Div> {
+        let colors = cx.theme().colors;
+        let entry = self.entries.get(index);
+        let selected = index == self.selected;
+        let row = div()
+            .id(("pick", index))
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .rounded_md()
+            .border_1()
+            .border_color(if selected {
+                colors.primary
+            } else {
+                gpui::transparent_black()
+            })
+            .child(
+                div()
+                    .w(px(22.))
+                    .flex_shrink_0()
+                    .text_xs()
+                    .text_color(colors.muted_foreground)
+                    .child(format!("{}", index + 1)),
+            );
+        let Some(entry) = entry else {
+            return row
+                .child(div().size_4().flex_shrink_0())
+                .child(div().flex_1().child("\u{a0}"));
+        };
+        row.when(selected, |row| row.bg(colors.primary.opacity(0.14)))
+            .hover(|row| row.bg(colors.secondary))
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                this.select(index, window, cx);
+                if event.click_count() == 2 {
+                    this.copy(window, cx);
+                }
+            }))
+            .child(
+                Icon::new(match entry.kind {
+                    Kind::Image => IconName::Image,
+                    Kind::Link => IconName::Link,
+                    Kind::File => IconName::Paperclip,
+                    Kind::Text => IconName::FileText,
+                })
+                .size_4()
+                .flex_shrink_0()
+                .text_color(colors.muted_foreground),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .truncate()
+                    .child(entry.preview.clone()),
+            )
+    }
+
+    /// The rows in `range`, asking for the next pages a page ahead of them.
+    fn rows(
+        &mut self,
+        range: Range<usize>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Vec<Div> {
+        self.load_through(range.end + PAGE_SIZE / 2, window, cx);
+        // Spacing goes inside each item, so the list measures it as part of the row height.
+        range
+            .map(|index| div().pb_0p5().child(self.row(index, cx)))
+            .collect()
+    }
+}
+
 impl Render for Picker {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = cx.theme();
@@ -417,57 +525,6 @@ impl Render for Picker {
         let border_width = config.picker.border_width;
         let animation = config.animation.clone();
         let _ = window;
-        let rows = self.entries.iter().enumerate().map(|(index, entry)| {
-            let selected = index == self.selected;
-            div()
-                .id(("pick", index))
-                .flex()
-                .items_center()
-                .gap_2()
-                .px_2()
-                .py_1()
-                .rounded_md()
-                .border_1()
-                .border_color(if selected {
-                    colors.primary
-                } else {
-                    gpui::transparent_black()
-                })
-                .when(selected, |row| row.bg(colors.primary.opacity(0.14)))
-                .hover(|row| row.bg(colors.secondary))
-                .cursor_pointer()
-                .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
-                    this.select(index, window, cx);
-                    if event.click_count() == 2 {
-                        this.copy(window, cx);
-                    }
-                }))
-                .child(
-                    div()
-                        .w(px(22.))
-                        .flex_shrink_0()
-                        .text_xs()
-                        .text_color(colors.muted_foreground)
-                        .child(format!("{}", index + 1)),
-                )
-                .child(
-                    Icon::new(match entry.kind {
-                        Kind::Image => IconName::Image,
-                        Kind::Link => IconName::Link,
-                        Kind::File => IconName::Paperclip,
-                        Kind::Text => IconName::FileText,
-                    })
-                    .size_4()
-                    .text_color(colors.muted_foreground),
-                )
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex_1()
-                        .truncate()
-                        .child(entry.preview.clone()),
-                )
-        });
         let preview = match &self.preview {
             Some((_, Preview::Image(image))) => img(image.clone())
                 .size_full()
@@ -568,17 +625,10 @@ impl Render for Picker {
                             .flex_1()
                             .min_w_0()
                             .child(
-                                div()
-                                    .id("pick-list")
+                                uniform_list("pick-list", self.total, cx.processor(Self::rows))
                                     .size_full()
                                     .pr_3()
-                                    .overflow_y_scroll()
-                                    .track_scroll(&self.scroll)
-                                    .on_scroll(cx.listener(Self::scrolled))
-                                    .flex()
-                                    .flex_col()
-                                    .gap_0p5()
-                                    .children(rows),
+                                    .track_scroll(&self.scroll),
                             )
                             .child(
                                 div().absolute().inset_0().child(

@@ -73,6 +73,20 @@ impl History {
 
     fn list(&self, query: &str, before: Option<i64>) -> Result<Reply> {
         ensure!(query.len() <= 4096, "Search query is too long");
+        // Every word must appear, in any order.
+        let words =
+            serde_json::to_string(&query.to_lowercase().split_whitespace().collect::<Vec<_>>())?;
+        let total = match before {
+            None => Some(
+                self.db
+                    .prepare_cached(
+                        "SELECT count(*) FROM history
+                 WHERE NOT EXISTS (SELECT 1 FROM json_each(?1) WHERE instr(folded, value) = 0)",
+                    )?
+                    .query_row([&words], |row| row.get::<_, i64>(0))? as usize,
+            ),
+            Some(_) => None,
+        };
         let mut query_rows = self.db.prepare_cached(
             "SELECT id, captured_at, substr(coalesce(file_label, text), 1, ?3), kind
              FROM history WHERE (?1 IS NULL OR id < ?1)
@@ -82,10 +96,7 @@ impl History {
         let entries = query_rows.query_map(
             params![
                 before,
-                // Every word must appear, in any order.
-                serde_json::to_string(
-                    &query.to_lowercase().split_whitespace().collect::<Vec<_>>()
-                )?,
+                words,
                 (PREVIEW_CHARS + 1) as i64,
                 (PAGE_SIZE + 1) as i64
             ],
@@ -124,6 +135,7 @@ impl History {
             entries,
             next_before,
             recording: self.recording,
+            total,
         })
     }
 
@@ -439,12 +451,14 @@ mod tests {
         let Reply::Page {
             entries,
             next_before,
+            total,
             ..
         } = history.list("café", None)?
         else {
             bail!("Expected a history page");
         };
         assert_eq!(entries.len(), PAGE_SIZE);
+        assert_eq!(total, Some(PAGE_SIZE + 2));
         assert_eq!(entries[0].id, (PAGE_SIZE + 2) as i64);
         assert!(entries[0].preview.ends_with('…'));
         assert!(
@@ -455,11 +469,13 @@ mod tests {
         let Reply::Page {
             entries,
             next_before,
+            total,
             ..
         } = history.list("café", next_before)?
         else {
             bail!("Expected the next history page");
         };
+        assert_eq!(total, None);
         assert_eq!(
             entries.iter().map(|entry| entry.id).collect::<Vec<_>>(),
             [2, 1]

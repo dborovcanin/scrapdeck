@@ -90,6 +90,9 @@ pub enum Reply {
         entries: Vec<Entry>,
         next_before: Option<i64>,
         recording: bool,
+        /// How many entries match the query in all, sent with the first page only.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        total: Option<usize>,
     },
     Text {
         text: String,

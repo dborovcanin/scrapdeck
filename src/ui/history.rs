@@ -181,6 +181,7 @@ impl Workspace {
                         entries,
                         next_before,
                         recording,
+                        ..
                     }) => {
                         history.entries.extend(entries);
                         history.next = next_before;
@@ -279,6 +280,7 @@ impl Workspace {
                             entries: page,
                             next_before,
                             recording,
+                            ..
                         } = request(Command::List {
                             query: query.clone(),
                             before,
