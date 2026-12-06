@@ -5649,11 +5649,26 @@ dependencies = [
  "mime_guess",
  "open",
  "rusqlite",
+ "scrapdeck-capture",
  "serde",
  "serde_json",
  "tempfile",
  "tray-icon",
  "uuid",
+]
+
+[[package]]
+name = "scrapdeck-capture"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "directories",
+ "libc",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "url",
 ]
 
 [[package]]

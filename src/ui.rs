@@ -1,3 +1,7 @@
+#[cfg(target_os = "linux")]
+#[path = "history.rs"]
+mod history;
+
 use crate::{
     chat::ChatPane,
     store::{BlockLink, Card, Content, Event, MAX_ZOOM, MIN_ZOOM, Space, Store, Timestamp},
@@ -137,6 +141,8 @@ pub struct Workspace {
     theme_picker: Entity<SelectState<Vec<ThemePreference>>>,
     chat: Entity<ChatPane>,
     chat_open: bool,
+    #[cfg(target_os = "linux")]
+    history: history::HistoryView,
     note: Entity<TextareaState>,
     name: Entity<InputState>,
     annotation: Entity<TextareaState>,
@@ -222,6 +228,8 @@ impl Workspace {
             theme_picker,
             chat,
             chat_open: false,
+            #[cfg(target_os = "linux")]
+            history: history::HistoryView::new(window, cx),
             note: cx
                 .new(|cx| TextareaState::new(window, cx).placeholder("Write or paste a thought…")),
             name: cx.new(|cx| InputState::new(window, cx).placeholder("Space name")),
@@ -744,8 +752,7 @@ impl Workspace {
         let space = self.space().id;
         let at = Utc::now();
         cx.spawn_in(window, async move |this, cx| {
-            let result = task.await;
-            let _ = this.update_in(cx, |this, window, cx| match result {
+            let result = match task.await {
                 Ok(Some(item)) => {
                     let mut entries = Vec::new();
                     let mut text = String::new();
@@ -759,13 +766,22 @@ impl Workspace {
                         }
                     }
                     if !text.trim().is_empty() && entries.is_empty() {
-                        entries.push(Capture::Text(text));
+                        entries = cx
+                            .background_spawn(async move { clipboard_text(text) })
+                            .await;
                     }
+                    Ok(entries)
+                }
+                Ok(None) => Ok(Vec::new()),
+                Err(error) => Err(error),
+            };
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok(entries) if !entries.is_empty() => {
                     if let Some(index) = this.spaces.iter().position(|item| item.id == space) {
                         this.capture(index, at, entries, None, window, cx);
                     }
                 }
-                Ok(None) => this.report(true, "The clipboard has no supported capture.", cx),
+                Ok(_) => this.report(true, "The clipboard has no supported capture.", cx),
                 Err(error) => this.report(true, error.to_string(), cx),
             });
         })
@@ -1819,6 +1835,13 @@ impl Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(target_os = "linux")]
+        if self.history.open {
+            return self.render_history(cx).into_any_element();
+        }
+        #[cfg(target_os = "linux")]
+        let history_button = button(cx, "open-history", "Clipboard history", false)
+            .on_click(cx.listener(|this, _, window, cx| this.open_history(window, cx)));
         let colors = cx.theme().colors;
         let count = self.space().cards.len();
         let timeline = self.timeline.is_some();
@@ -1877,6 +1900,11 @@ impl Render for Workspace {
                                     .child("Scrapdeck"),
                             ),
                     )
+                    .when(cfg!(target_os = "linux"), |sidebar| {
+                        #[cfg(target_os = "linux")]
+                        let sidebar = sidebar.child(history_button);
+                        sidebar
+                    })
                     .child(
                         div()
                             .flex()
@@ -2077,6 +2105,7 @@ impl Render for Workspace {
                             )),
                     ),
             )
+            .into_any_element()
     }
 }
 
@@ -2244,6 +2273,15 @@ fn link_preview(url: &str) -> (&str, &str) {
     (host, path.strip_prefix('/').unwrap_or(path))
 }
 
+fn clipboard_text(text: String) -> Vec<Capture> {
+    match scrapdeck_capture::file_paths(&text) {
+        Some(paths) if paths.iter().all(|path| path.is_file()) => {
+            paths.into_iter().map(Capture::File).collect()
+        }
+        _ => vec![Capture::Text(text)],
+    }
+}
+
 fn button(
     cx: &App,
     id: impl Into<ElementId>,
@@ -2307,7 +2345,7 @@ fn format_timestamp(time: Timestamp) -> String {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
-    use super::{Capture, Content, Panel, Store, Workspace, bind_keys};
+    use super::{Content, Panel, Store, Workspace, bind_keys, clipboard_text};
     use chrono::Utc;
     use gpui::{AppContext, QuitMode, WindowOptions};
     use std::{cell::RefCell, rc::Rc, time::Duration};
@@ -2353,7 +2391,7 @@ mod tests {
                             view.capture(
                                 0,
                                 Utc::now(),
-                                vec![Capture::File(source.clone())],
+                                clipboard_text(source.to_string_lossy().into_owned()),
                                 None,
                                 window,
                                 cx,

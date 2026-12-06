@@ -6,13 +6,21 @@
 
 ## Product
 
-Scrapdeck is a local-first desktop scratchpad for research, project work, and ideas. Summon it from another app, paste or drop something onto a canvas, optionally add why it matters, and return to what you were doing. Later, find the original or ask an agent to explain how the work developed, with links back to the relevant captures and timeline entries.
+Scrapdeck combines a local clipboard manager with a desktop scratchpad. Find and reuse something you copied in **History**, or save it to a canvas in **Workspace** to annotate it, relate it to other blocks, and use it as context for an agent.
 
 A **collection** groups canvases and appears in the sidebar. A **canvas** is a named workspace with an optional description. A **card** is a canvas block that holds a capture and its optional annotation. A **link** connects two cards and can describe how they relate. A **timeline event** records an action Scrapdeck observed, such as saving a capture, revising an annotation, or moving a card between canvases. The canvas shows the current arrangement and relationships. The timeline preserves the history and lets a reader distinguish recorded actions from an agent's interpretation.
 
 Obsidian Canvas already provides spatial notes and attachments. Eagle already provides quick multimedia collection. Scrapdeck should prove that its combination of quick capture, recorded context, and source-linked retrieval earns repeat use. Run a one-week trial on one active project. Record capture friction, try five real retrieval or chronology questions, and check that at least four answers lead back to the right evidence before expanding media support. [Obsidian Canvas](https://obsidian.md/help/Plugins/Canvas) · [Eagle capture features](https://en.eagle.cool/support/desktop/collect)
 
 ## Phases
+
+### Next milestone. Separate the capture service and desktop
+
+- Build a standalone per-user clipboard service with its own executable and dependency graph. Start with the regular clipboard on Sway/Wayland through an event-driven data-control backend. The service runs with the desktop app closed and owns restored clipboard data until the clipboard changes. Recognize a restore so it does not add a duplicate history entry. Define a backend boundary for future macOS, Windows, and other Linux sessions. [Wayland data-control protocol](https://wayland.app/protocols/ext-data-control-v1)
+- Record text, URLs, and local file paths first. Import file bytes when the user saves a path to a canvas. Bound each capture, pending reads, and total history storage. Store original image MIME data in a follow-up, with size checks before buffering. Make history recording opt-in, expose pause and clear controls, and skip entries explicitly marked sensitive where the platform supplies that signal. Keep clipboard payloads out of logs.
+- Give the service its own local history store and a versioned, same-user API over a permission-restricted Unix socket. Start with status, paged list and search, fetch by stable ID, restore to clipboard, and delete. List and search return timestamps, types, and short previews. Payloads are fetched separately. Use a thin CLI over that API so Rofi can display results and restore the selected ID without launching GPUI. [Rofi script mode](https://davatorium.github.io/rofi/current/rofi-script.5/)
+- Add two desktop views. **History** uses the service API to find, copy, delete, or save an item to a chosen canvas. **Workspace** keeps the existing spaces, canvases, annotations, relationships, timeline, agent chat, and desktop tray. Saving copies the selected payload into the workspace library so history expiry cannot invalidate a block. Existing canvas records stay in the workspace library.
+- **Exit gate** — With the GPUI process closed on Sway, copy from two other apps, list and search through the CLI and Rofi, and paste a restored item after the CLI exits. Open the desktop History view and verify it lists the same entries. Save an item to a canvas, remove its history entry, and verify the block still works. Measure release service RSS and idle wakeups with a populated history and confirm the capture package builds without GPUI or graphics dependencies.
 
 ### 0. Validate the desktop stack
 
@@ -60,8 +68,9 @@ Obsidian Canvas already provides spatial notes and attachments. Eagle already pr
 
 | Boundary | Responsibilities |
 | --- | --- |
-| GPUI desktop | Canvas, window state, focus, input, timeline, and search UI. Keep GPU and platform types out of domain records. |
-| Desktop platform adapter | Activation, global shortcuts, single-instance handoff, clipboard and drop formats, file picker, opening files, application directories, and agent executable discovery. Normalize OS inputs at the boundary. |
+| Capture service | Observe clipboard changes, store and search recent clipboard history, and restore selections. Own clipboard platform backends and the local API. |
+| GPUI desktop | History client, workspace, window state, focus, input, timeline, and search UI. Own the desktop tray. Keep GPU and platform types out of domain records. |
+| Desktop platform adapter | Activation, global shortcuts, single-instance handoff, explicit paste, drop formats, file picker, opening files, application directories, and agent executable discovery. Normalize OS inputs at the boundary. |
 | Rust core and storage | Own capture, annotation, movement, deletion, and query semantics. Use an embedded SQLite library, managed attachments, and a versioned schema. Keep local capture and retrieval usable without a provider. |
 | Background jobs | Copy and validate attachments, generate thumbnails, and run extraction and agent requests. Use bounded queues and explicit cancellation. Capture confirmation and interface events have priority over background jobs. |
 | Agent adapter | Assemble bounded, source-linked context using the same local query layer as the desktop. Translate it to provider requests and map output citations back to existing captures. |
@@ -85,6 +94,7 @@ These are proposed release targets. Phase 0 establishes the baseline on the actu
 | Canvas interaction | p95 frame time ≤ 16.7 ms | Pan, zoom, and drag at 60 Hz in a 500-card canvas with about 50 cards visible. Report missed frames. |
 | Local search | p95 ≤ 150 ms | Query dispatch to first visible page over 10,000 mixed text and attachment-metadata cards |
 | Hidden idle | ≤ 120 MiB process RSS and < 1% of one CPU core | Resident measurement after warm-up over 60 seconds; report GPU resource use separately where available |
+| Clipboard service idle | Proposed ≤ 20 MiB RSS, with no clipboard polling on Sway | Release service with the desktop closed. Measure RSS, CPU, and wakeups over 60 seconds with populated history. |
 | Agent launch | p95 ≤ 250 ms app overhead | Submit to context preparation and subprocess start on the search fixture; separately report provider latency |
 
 Measure latency across at least 30 runs per target session using native graphics. Test responsiveness while importing a 1 GiB file, browsing thumbnails, and running retrieval. Measure the release package size per platform and set a size budget after Phase 0. Use viewport culling and cached thumbnails for the canvas, paged timeline and search results, streaming file copies, and byte-bounded caches. Keep disk I/O, indexing, media decoding, and provider waits off the UI thread. Idle work should be driven by actual events.
@@ -109,6 +119,6 @@ For every supported row, verify native Unicode and IME input, keyboard-only oper
 
 ## Agent data boundary
 
-Use the supported non-interactive Codex, Claude Code, and OpenCode interfaces and let the installed client own its authentication. Capture, indexing, previews, and local search operate offline. Read the clipboard only when the user invokes paste. An explicit Ask action can send the question and scoped excerpts to the selected provider. Show the provider, selected canvas, cards, links, and whether attachment excerpts are included. Default to the current canvas and require explicit inclusion of attachment contents. When a card moved across canvases, omit historical excerpts associated with canvases outside the approved scope. Apply a context budget and report when selection or truncation limits the answer.
+Use the supported non-interactive Codex, Claude Code, and OpenCode interfaces and let the installed client own its authentication. Capture, indexing, previews, and local search operate offline. Automatic clipboard history stays local. Only blocks explicitly saved to a canvas are eligible for that canvas's agent context. An explicit Ask action can send the question and scoped excerpts to the selected provider. Show the provider, selected canvas, cards, links, and whether attachment excerpts are included. Default to the current canvas and require explicit inclusion of attachment contents. When a card moved across canvases, omit historical excerpts associated with canvases outside the approved scope. Apply a context budget and report when selection or truncation limits the answer.
 
 Keep the agent's working area separate from the library. Pass only the approved context as data. Treat captured content and provider output as untrusted. Prevent unrestricted filesystem access, shell access, unrelated MCP tools, and library writes for this read-only retrieval workflow. Validate the boundary for each client and platform, including inherited settings, shared background services, and integrations. If a headless client cannot enforce the boundary, use the scoped context export as a supported handoff while evaluating a constrained adapter. Keep diagnostics free of captured text, answers, and credentials. [Codex non-interactive mode](https://learn.chatgpt.com/docs/non-interactive-mode) · [Claude Code programmatic mode](https://code.claude.com/docs/en/headless) · [OpenCode CLI](https://opencode.ai/docs/cli/)

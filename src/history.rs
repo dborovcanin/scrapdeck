@@ -1,0 +1,452 @@
+use super::{Panel, Workspace, button, clipboard_text};
+use chrono::{DateTime, Local, Utc};
+use gpui::prelude::*;
+use gpui::*;
+use gpui_component::{
+    ActiveTheme as _,
+    input::{Input, InputEvent, InputState},
+};
+use scrapdeck_capture::{Command, Entry, Reply, request};
+use std::time::Duration;
+
+pub(super) struct HistoryView {
+    pub(super) open: bool,
+    query: Entity<InputState>,
+    entries: Vec<Entry>,
+    next: Option<i64>,
+    recording: Option<bool>,
+    generation: u64,
+    busy: bool,
+    changing: bool,
+    clear_confirmation: bool,
+    message: Option<(bool, String)>,
+    scroll: ScrollHandle,
+}
+
+impl HistoryView {
+    pub(super) fn new(window: &mut Window, cx: &mut Context<Workspace>) -> Self {
+        let query =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Search clipboard history"));
+        cx.subscribe_in(&query, window, |this, _, event, window, cx| {
+            if this.history.open && matches!(event, InputEvent::Change) {
+                this.load_history(None, Duration::from_millis(180), window, cx);
+            }
+        })
+        .detach();
+        Self {
+            open: false,
+            query,
+            entries: Vec::new(),
+            next: None,
+            recording: None,
+            generation: 0,
+            busy: false,
+            changing: false,
+            clear_confirmation: false,
+            message: None,
+            scroll: ScrollHandle::new(),
+        }
+    }
+}
+
+impl Workspace {
+    pub(super) fn open_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.history.open = true;
+        self.history.message = None;
+        self.history
+            .query
+            .update(cx, |query, cx| query.focus(window, cx));
+        self.load_history(None, Duration::ZERO, window, cx);
+    }
+
+    fn close_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.history.open = false;
+        self.history.generation += 1;
+        self.history.entries.clear();
+        self.history.clear_confirmation = false;
+        self.focus.focus(window, cx);
+        cx.notify();
+    }
+
+    fn load_history(
+        &mut self,
+        before: Option<i64>,
+        delay: Duration,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.history.generation += 1;
+        let generation = self.history.generation;
+        self.history.busy = true;
+        if before.is_none() {
+            self.history.next = None;
+            self.history.entries.clear();
+            self.history.scroll.set_offset(point(px(0.), px(0.)));
+        }
+        let query = self.history.query.read(cx).value().to_string();
+        let timer = cx.background_executor().timer(delay);
+        cx.spawn_in(window, async move |this, cx| {
+            if !delay.is_zero() {
+                timer.await;
+            }
+            if !this
+                .update(cx, |this, _| this.history.generation == generation)
+                .unwrap_or(false)
+            {
+                return;
+            }
+            let result = cx
+                .background_spawn(async move { request(Command::List { query, before }) })
+                .await;
+            let _ = this.update_in(cx, |this, _, cx| {
+                let history = &mut this.history;
+                if history.generation != generation {
+                    return;
+                }
+                history.busy = false;
+                match result {
+                    Ok(Reply::Page {
+                        entries,
+                        next_before,
+                        recording,
+                    }) => {
+                        history.entries.extend(entries);
+                        history.next = next_before;
+                        history.recording = Some(recording);
+                        if history.message.as_ref().is_some_and(|(failed, _)| *failed) {
+                            history.message = None;
+                        }
+                    }
+                    Ok(_) => {
+                        history.message =
+                            Some((true, "Unexpected response from clipboard service".into()))
+                    }
+                    Err(error) => {
+                        history.recording = None;
+                        history.message = Some((true, error.to_string()));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn change_history(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
+        if self.history.changing {
+            return;
+        }
+        self.history.changing = true;
+        self.history.clear_confirmation = false;
+        let copied = matches!(command, Command::Restore { .. });
+        let task = cx.background_spawn(async move { request(command) });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.history.changing = false;
+                match result {
+                    Ok(_) if copied => {
+                        this.history.message = Some((false, "Copied to clipboard".into()))
+                    }
+                    Ok(_) if this.history.open => {
+                        this.history.message = None;
+                        this.load_history(None, Duration::ZERO, window, cx);
+                    }
+                    Ok(_) => {}
+                    Err(error) => this.history.message = Some((true, error.to_string())),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn save_history(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        if self.history.changing {
+            return;
+        }
+        self.history.changing = true;
+        let space = self.space().id;
+        let task = cx.background_spawn(async move {
+            match request(Command::Get { id })? {
+                Reply::Text { text } => Ok(clipboard_text(text)),
+                _ => anyhow::bail!("Unexpected response from clipboard service"),
+            }
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.history.changing = false;
+                match result {
+                    Ok(entries) => {
+                        if let Some(index) = this.spaces.iter().position(|item| item.id == space) {
+                            if this.capture(index, Utc::now(), entries, None, window, cx) {
+                                this.chat_open = false;
+                                this.timeline = None;
+                                this.timeline_generation += 1;
+                                this.set_panel(Panel::Closed, window, cx);
+                                this.close_history(window, cx);
+                            } else if let Some((_, message)) = &this.status {
+                                this.history.message = Some((true, message.clone()));
+                            }
+                        } else {
+                            this.history.message =
+                                Some((true, "The destination space was removed".into()));
+                        }
+                    }
+                    Err(error) => this.history.message = Some((true, error.to_string())),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    pub(super) fn render_history(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = cx.theme().colors;
+        let history = &self.history;
+        div()
+            .id("clipboard-history")
+            .key_context("Scrapdeck")
+            .on_action(
+                cx.listener(|this, _: &super::Dismiss, window, cx| this.close_history(window, cx)),
+            )
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(colors.background)
+            .text_color(colors.foreground)
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .px_5()
+                    .py_3()
+                    .bg(colors.popover)
+                    .border_b_1()
+                    .border_color(colors.border)
+                    .child(
+                        button(cx, "back-to-workspace", "Workspace", false).on_click(
+                            cx.listener(|this, _, window, cx| this.close_history(window, cx)),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_lg()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Clipboard history"),
+                    )
+                    .when_some(history.recording, |header, recording| {
+                        header
+                            .child(
+                                div()
+                                    .text_sm()
+                                    .text_color(colors.muted_foreground)
+                                    .child(if recording { "Recording" } else { "Paused" }),
+                            )
+                            .child(
+                                button(
+                                    cx,
+                                    "toggle-recording",
+                                    if recording { "Pause" } else { "Resume" },
+                                    false,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        this.change_history(
+                                            if recording {
+                                                Command::Pause
+                                            } else {
+                                                Command::Resume
+                                            },
+                                            window,
+                                            cx,
+                                        );
+                                    },
+                                )),
+                            )
+                            .child(button(cx, "clear-history", "Clear", false).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.history.clear_confirmation = true;
+                                    cx.notify();
+                                }),
+                            ))
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .px_5()
+                    .py_3()
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .child(Input::new(&history.query).w_full()),
+                    )
+                    .child(
+                        button(cx, "refresh-history", "Refresh", false).on_click(cx.listener(
+                            |this, _, window, cx| {
+                                this.load_history(None, Duration::ZERO, window, cx)
+                            },
+                        )),
+                    ),
+            )
+            .when(history.clear_confirmation, |body| {
+                body.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px_5()
+                        .pb_3()
+                        .child(div().flex_1().child("Clear all clipboard history?"))
+                        .child(
+                            button(cx, "cancel-clear-history", "Cancel", false).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    this.history.clear_confirmation = false;
+                                    cx.notify();
+                                }),
+                            ),
+                        )
+                        .child(
+                            button(cx, "confirm-clear-history", "Clear history", true).on_click(
+                                cx.listener(|this, _, window, cx| {
+                                    this.change_history(Command::Clear, window, cx)
+                                }),
+                            ),
+                        ),
+                )
+            })
+            .when_some(history.message.as_ref(), |body, (failed, message)| {
+                body.child(
+                    div()
+                        .px_5()
+                        .pb_3()
+                        .text_sm()
+                        .text_color(if *failed {
+                            colors.danger
+                        } else {
+                            colors.muted_foreground
+                        })
+                        .child(message.clone()),
+                )
+            })
+            .child(
+                div()
+                    .id("history-results")
+                    .track_scroll(&history.scroll)
+                    .overflow_y_scroll()
+                    .min_h_0()
+                    .flex_1()
+                    .px_5()
+                    .pb_5()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .when(history.entries.is_empty(), |list| {
+                        list.child(
+                            div()
+                                .py_4()
+                                .text_sm()
+                                .text_color(colors.muted_foreground)
+                                .child(if history.busy {
+                                    "Loading history…"
+                                } else if history.recording.is_none() {
+                                    "Start scrapdeck-capture serve in your Wayland session."
+                                } else if history.query.read(cx).value().trim().is_empty() {
+                                    "No saved clipboard items yet."
+                                } else {
+                                    "No matching clipboard items."
+                                }),
+                        )
+                    })
+                    .children(history.entries.iter().map(|entry| {
+                        let id = entry.id;
+                        let date = DateTime::from_timestamp(entry.captured_at, 0)
+                            .map(|at| at.with_timezone(&Local).format("%b %d · %H:%M").to_string())
+                            .unwrap_or_default();
+                        div()
+                            .id(("clipboard-entry", id as u64))
+                            .flex()
+                            .items_center()
+                            .gap_3()
+                            .rounded_md()
+                            .p_3()
+                            .bg(colors.secondary)
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .flex_1()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap_2()
+                                            .text_xs()
+                                            .child(
+                                                div()
+                                                    .rounded_full()
+                                                    .bg(colors.accent)
+                                                    .px_2()
+                                                    .py_0p5()
+                                                    .child(entry.kind.label()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_color(colors.muted_foreground)
+                                                    .child(date),
+                                            ),
+                                    )
+                                    .child(div().truncate().child(entry.preview.clone())),
+                            )
+                            .child(
+                                button(cx, "copy-entry", "Copy", false).on_click(cx.listener(
+                                    move |this, _, window, cx| {
+                                        this.change_history(Command::Restore { id }, window, cx)
+                                    },
+                                )),
+                            )
+                            .child(
+                                button(cx, "save-entry", "Save", false).on_click(cx.listener(
+                                    move |this, _, window, cx| this.save_history(id, window, cx),
+                                )),
+                            )
+                            .child(button(cx, "delete-entry", "Delete", false).on_click(
+                                cx.listener(move |this, _, window, cx| {
+                                    this.change_history(Command::Delete { id }, window, cx)
+                                }),
+                            ))
+                    }))
+                    .when_some(history.next.filter(|_| !history.busy), |list, before| {
+                        list.child(
+                            button(cx, "load-more-history", "Load more", false).on_click(
+                                cx.listener(move |this, _, window, cx| {
+                                    this.load_history(Some(before), Duration::ZERO, window, cx)
+                                }),
+                            ),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .px_5()
+                    .py_2()
+                    .border_t_1()
+                    .border_color(colors.border)
+                    .text_sm()
+                    .text_color(colors.muted_foreground)
+                    .child(format!("Save adds a block to {}", self.space().name)),
+            )
+    }
+}

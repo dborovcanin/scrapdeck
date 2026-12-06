@@ -8,13 +8,28 @@ export SCRAPDECK_INSTALL_BIN_DIR := $(BINDIR)
 export SCRAPDECK_INSTALL_DATA_DIR := $(DATADIR)
 export SCRAPDECK_INSTALL_ROOT := $(DESTDIR)
 
-.PHONY: build install
+.PHONY: build build-capture install install-capture
 
 build:
 	$(CARGO) build --release --locked --target-dir "$(CARGO_TARGET_DIR)" --bin scrapdeck
 
+build-capture:
+	$(CARGO) build --release --locked --target-dir "$(CARGO_TARGET_DIR)" -p scrapdeck-capture
+
+install-capture: build-capture scrapdeck-capture.service.in
+	@set -eu; \
+	executable="$$SCRAPDECK_INSTALL_BIN_DIR/scrapdeck-capture"; \
+	case "$$executable" in /*) ;; *) printf '%s\n' 'BINDIR must be absolute' >&2; exit 1;; esac; \
+	entry=$$(mktemp); \
+	trap 'rm -f "$$entry"' EXIT HUP INT TERM; \
+	service_executable=$$(printf '%s' "$$executable" | sed 's/[\\"]/\\&/g; s/%/%%/g'); \
+	cat scrapdeck-capture.service.in > "$$entry"; \
+	printf 'ExecStart=:"%s" serve\n' "$$service_executable" >> "$$entry"; \
+	install -Dm755 "$(CARGO_TARGET_DIR)/release/scrapdeck-capture" "$$SCRAPDECK_INSTALL_ROOT$$executable"; \
+	install -Dm644 "$$entry" "$$SCRAPDECK_INSTALL_ROOT$$SCRAPDECK_INSTALL_DATA_DIR/systemd/user/scrapdeck-capture.service"
+
 # Pass the executable path as an argument so launchers can expand literal percent signs.
-install: build scrapdeck.desktop scrapdeck.service.in logo.png
+install: build install-capture scrapdeck.desktop scrapdeck.service.in logo.png
 	@set -eu; \
 	executable="$$SCRAPDECK_INSTALL_BIN_DIR/scrapdeck"; \
 	icon="$$SCRAPDECK_INSTALL_DATA_DIR/pixmaps/scrapdeck.png"; \

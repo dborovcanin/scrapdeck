@@ -1,0 +1,16 @@
+#[cfg(target_os = "linux")]
+mod service;
+
+#[cfg(target_os = "linux")]
+fn main() {
+    if let Err(error) = service::run() {
+        eprintln!("Scrapdeck capture: {error:#}");
+        std::process::exit(1);
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn main() {
+    eprintln!("Scrapdeck capture currently supports Linux Wayland.");
+    std::process::exit(1);
+}

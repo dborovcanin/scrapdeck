@@ -32,7 +32,7 @@ scrapdeck
 
 Run Scrapdeck in a Wayland or X11 session with a compatible graphics driver. The file picker uses your desktop portal.
 
-`make install` builds in release mode and installs the binary in `~/.local/bin`. It also installs the application launcher, logo, and optional systemd user service under `~/.local/share`. If the shell cannot find the command, add `~/.local/bin` to your `PATH` or run `~/.local/bin/scrapdeck`.
+`make install` builds in release mode and installs the desktop and capture binaries in `~/.local/bin`. It also installs the application launcher, logo, and optional systemd user services under `~/.local/share`. If the shell cannot find the command, add `~/.local/bin` to your `PATH` or run `~/.local/bin/scrapdeck`.
 
 ```sh
 make install PREFIX=/usr/local
@@ -45,6 +45,44 @@ cargo run --locked
 ### Build on macOS or Windows
 
 Use a native Rust toolchain with Xcode command-line tools on macOS or the Visual Studio C++ Build Tools and Windows SDK on Windows. From the checkout, run `cargo build --release --locked` and then `./target/release/scrapdeck` on macOS or `.\target\release\scrapdeck.exe` in PowerShell. Native builds and packaging still need qualification on those platforms.
+
+## Clipboard history on Linux
+
+Install `wl-clipboard` using your distribution's package manager. The capture service uses it to watch the regular clipboard on Sway and other Wayland compositors with clipboard data-control support. Start it explicitly from your Wayland session to begin recording. It works with the desktop app closed.
+
+```sh
+make install-capture        # or use make install to install both components
+scrapdeck-capture serve     # foreground, stop with Ctrl+C
+```
+
+To run it as a user service instead:
+
+```sh
+systemctl --user daemon-reload
+systemctl --user import-environment WAYLAND_DISPLAY
+systemctl --user start scrapdeck-capture.service
+```
+
+Use **Clipboard history** in Scrapdeck to search saved items, copy one back to the clipboard, or delete it. **Save** adds the item to the active space. Pasted absolute paths and local file URLs for existing regular files are imported as attachments. When saving a file entry from history, Scrapdeck copies the file at that point. The resulting block survives removal of both the source file and the history entry.
+
+The service stores text, links, and file paths. It accepts up to 1 MiB per item and retains up to 1,000 entries within a 32 MiB text and search-index budget. It skips entries marked sensitive by the clipboard producer. Unmarked clipboard content may be saved. **Pause** persists across restarts. **Clear** deletes saved history. The history database lives in `$XDG_DATA_HOME/scrapdeck-capture` (default `~/.local/share/scrapdeck-capture`). Raw history is outside the canvas chat context.
+
+### CLI and Rofi
+
+```sh
+scrapdeck-capture status
+scrapdeck-capture list "search text"    # JSON results, newest first
+scrapdeck-capture list "" 42           # page before ID 42
+scrapdeck-capture get 42               # original clipboard bytes
+scrapdeck-capture restore 42           # copy entry to the clipboard
+scrapdeck-capture delete 42
+scrapdeck-capture pause
+scrapdeck-capture resume
+scrapdeck-capture clear
+rofi -show clipboard -modes 'clipboard:scrapdeck-capture'
+```
+
+The CLI uses a Unix socket at `$XDG_RUNTIME_DIR/scrapdeck-capture/history.sock`. Clients send one newline-terminated UTF-8 JSON request per connection and receive one newline-terminated JSON reply. Every request includes `"version":1` and an `"op"` value. Operations are `status`, `list` (optional `query` and `before`), `get`, `restore`, `delete` (each takes `id`), `pause`, `resume`, and `clear`. For example, `{"version":1,"op":"list","query":"notes"}` returns a page with `entries`, `recording`, and `next_before`. Reuse `next_before` as `before` to continue the same search. Entries expose `id`, Unix seconds in `captured_at`, `kind`, and `preview`. A `get` reply includes the full `text`.
 
 ## Capture and revisit
 
