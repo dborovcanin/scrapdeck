@@ -39,6 +39,7 @@ use uuid::Uuid;
 const WIDTH: f32 = store::BLOCK_WIDTH;
 const HEIGHT: f32 = store::BLOCK_HEIGHT;
 const MARGIN: f32 = store::BLOCK_GAP;
+const CHAT_WIDTH: f32 = 420.;
 
 actions!(
     scrapdeck,
@@ -368,7 +369,6 @@ impl Workspace {
                 Rc::new(move |id, window, cx| {
                     let _ = workspace.update(cx, |this, cx| {
                         if this.reveal_card(id) {
-                            this.chat_open = false;
                             this.timeline = None;
                             this.timeline_generation += 1;
                             this.set_panel(Panel::Card(id), window, cx);
@@ -379,6 +379,12 @@ impl Workspace {
                 cx,
             )
         });
+        cx.subscribe_in(
+            &chat,
+            window,
+            |this, _, _: &chat::SendRequested, window, cx| this.send_chat(window, cx),
+        )
+        .detach();
         Self {
             writer: writer::Writer::new(store.clone(), window, cx),
             zoom_save: 0,
@@ -517,9 +523,6 @@ impl Workspace {
         if self.panel != panel {
             self.reset_annotation(window, cx);
         }
-        if panel != Panel::Closed {
-            self.chat_open = false;
-        }
         self.panel = panel;
         match panel {
             Panel::Write => self.note.update(cx, |state, cx| state.focus(window, cx)),
@@ -550,7 +553,10 @@ impl Workspace {
             return;
         }
         self.active = index;
-        self.chat_open = false;
+        if self.chat_open {
+            self.chat
+                .update(cx, |chat, cx| chat.set_space(self.space(), window, cx));
+        }
         self.link_source = None;
         self.pan = None;
         self.timeline = None;
@@ -560,13 +566,14 @@ impl Workspace {
         self.writer.write(move |store| store.select(id));
     }
 
+    fn send_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.chat
+            .update(cx, |chat, cx| chat.send(self.space(), window, cx));
+    }
+
     fn toggle_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.chat_open = !self.chat_open;
         if self.chat_open {
-            self.link_source = None;
-            self.timeline = None;
-            self.timeline_generation += 1;
-            self.set_panel(Panel::Closed, window, cx);
             self.chat
                 .update(cx, |chat, cx| chat.set_space(self.space(), window, cx));
         } else {
@@ -597,11 +604,8 @@ impl Workspace {
     }
 
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.chat_open {
-            self.chat.update(cx, |chat, cx| chat.send(window, cx));
-            return;
-        }
         match self.panel {
+            Panel::Closed if self.chat_open => self.send_chat(window, cx),
             Panel::Closed => {}
             Panel::Write => {
                 let text = self.note.read(cx).value();
@@ -1305,7 +1309,7 @@ impl Workspace {
     }
 
     fn finish_drag(&mut self, moving: &MoveCard, window: &mut Window, cx: &mut Context<Self>) {
-        if self.space().id != moving.space || self.timeline.is_some() || self.chat_open {
+        if self.space().id != moving.space || self.timeline.is_some() {
             return;
         }
         let position = self.world_point(clamp_drag(
@@ -2602,12 +2606,12 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &Dismiss, window, cx| {
                 if this.chat_open && this.chat.read(cx).is_running() {
                     this.chat.update(cx, |chat, cx| chat.cancel(cx));
-                } else if this.chat_open {
-                    this.toggle_chat(window, cx);
                 } else if this.link_source.take().is_some() {
                     this.report(false, "Link cancelled", cx);
                 } else if this.panel != Panel::Closed {
                     this.set_panel(Panel::Closed, window, cx);
+                } else if this.chat_open {
+                    this.toggle_chat(window, cx);
                 } else if !crate::sway("move scratchpad") {
                     window.minimize_window();
                 }
@@ -2748,7 +2752,6 @@ impl Render for Workspace {
                                         )
                                         .on_click(
                                             cx.listener(|this, _, window, cx| {
-                                                this.chat_open = false;
                                                 if this.timeline.is_some() {
                                                     this.timeline.take();
                                                     this.timeline_generation += 1;
@@ -2825,16 +2828,24 @@ impl Render for Workspace {
                             .min_h_0()
                             .min_w_0()
                             .flex_1()
-                            .child(if self.chat_open {
-                                self.chat.clone().into_any_element()
-                            } else {
-                                match &self.timeline {
-                                    Some(events) => self.timeline(events, cx).into_any_element(),
-                                    None => self.board(cx).into_any_element(),
-                                }
+                            .child(match &self.timeline {
+                                Some(events) => self.timeline(events, cx).into_any_element(),
+                                None => self.board(cx).into_any_element(),
                             })
-                            .when(!self.chat_open && self.panel != Panel::Closed, |body| {
+                            .when(self.panel != Panel::Closed, |body| {
                                 body.child(self.panel(cx))
+                            })
+                            .when(self.chat_open, |body| {
+                                body.child(
+                                    div()
+                                        .w(px(CHAT_WIDTH))
+                                        .flex_shrink_0()
+                                        .min_h_0()
+                                        .flex()
+                                        .border_l_1()
+                                        .border_color(colors.border)
+                                        .child(self.chat.clone()),
+                                )
                             }),
                     )
                     .child(
@@ -2894,9 +2905,7 @@ impl Render for Workspace {
                                     )
                                 },
                             )
-                            .when(!timeline && !self.chat_open, |bar| {
-                                bar.child(self.zoom_controls(cx))
-                            })
+                            .when(!timeline, |bar| bar.child(self.zoom_controls(cx)))
                             .child(div().flex_shrink_0().pl_3().child(
                                 if self.pending.is_empty() {
                                     format!(

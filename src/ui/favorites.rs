@@ -47,7 +47,6 @@ impl Workspace {
                 return false;
             }
         }
-        self.chat_open = false;
         self.timeline = None;
         if self.reveal_card(id) {
             self.set_panel(Panel::Card(id), window, cx);

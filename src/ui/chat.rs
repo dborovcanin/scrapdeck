@@ -39,6 +39,12 @@ struct Pending {
 
 type OpenSource = Rc<dyn Fn(Uuid, &mut Window, &mut App)>;
 
+/// The user asked to send the draft. The workspace answers with [`ChatPane::send`] and the
+/// canvas as it is now, since blocks can change while the chat stays open.
+pub struct SendRequested;
+
+impl EventEmitter<SendRequested> for ChatPane {}
+
 pub struct ChatPane {
     provider: Entity<SelectState<Vec<Provider>>>,
     draft: Entity<TextareaState>,
@@ -69,13 +75,14 @@ impl ChatPane {
             )
         });
         let draft = cx.new(|cx| {
-            let mut input = TextareaState::new(window, cx).placeholder("Ask about this canvas…");
+            let mut input =
+                TextareaState::new(window, cx).placeholder("Ask about or change this canvas…");
             input.set_submit_on_enter(true, cx);
             input
         });
-        cx.subscribe_in(&draft, window, |this, _, event, window, cx| {
+        cx.subscribe_in(&draft, window, |_, _, event, _, cx| {
             if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
-                this.send(window, cx);
+                cx.emit(SendRequested);
             }
         })
         .detach();
@@ -120,9 +127,16 @@ impl ChatPane {
         }
     }
 
-    pub fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn send(&mut self, space: &Space, window: &mut Window, cx: &mut Context<Self>) {
         if self.pending.is_some() {
             return;
+        }
+        if self
+            .scope
+            .as_ref()
+            .is_some_and(|scope| scope.id == space.id)
+        {
+            self.scope = Some(Scope::from_space(space));
         }
         let question = self.draft.read(cx).value().trim().to_owned();
         let Some(scope) = &self.scope else { return };
@@ -266,6 +280,7 @@ impl Render for ChatPane {
                         header.child(
                             div()
                                 .min_w_0()
+                                .flex_1()
                                 .truncate()
                                 .text_xs()
                                 .text_color(colors.muted_foreground)
@@ -290,7 +305,8 @@ impl Render for ChatPane {
                         feed.child(
                             div()
                                 .text_color(colors.muted_foreground)
-                                .child("Ask about this canvas. Attachment contents stay local."),
+                                .child("Ask about this canvas, or ask the agent to add notes, link blocks, or star \
+                                    favorites. It can change only this canvas and cannot delete."),
                         )
                     })
                     .children(self.turns.iter().enumerate().map(|(index, turn)| {
@@ -410,9 +426,7 @@ impl Render for ChatPane {
                                         .small()
                                         .label("Send")
                                         .on_click(
-                                            cx.listener(|this, _, window, cx| {
-                                                this.send(window, cx)
-                                            }),
+                                            cx.listener(|_, _, _, cx| cx.emit(SendRequested)),
                                         ),
                                 )
                             }),
@@ -425,14 +439,16 @@ impl Render for ChatPane {
                             .mt_2()
                             .text_xs()
                             .text_color(colors.muted_foreground)
-                            .child(if busy {
+                            .gap_2()
+                            .child(div().min_w_0().truncate().child(if busy {
                                 "Esc to cancel"
                             } else {
-                                "Enter to send · Shift+Enter for a newline"
-                            })
+                                "Enter sends · Shift+Enter adds a line"
+                            }))
                             .when(!busy, |actions| {
                                 actions.child(
                                     Button::new("copy-chat")
+                                        .flex_shrink_0()
                                         .ghost()
                                         .small()
                                         .label("Copy prompt")

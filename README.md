@@ -113,9 +113,11 @@ Install and sign in to the agent you want to use. Scrapdeck finds the executable
 - [Claude Code setup](https://code.claude.com/docs/en/setup)
 - [OpenCode installation](https://opencode.ai/docs/)
 
-Open a canvas and choose **Chat**, then select Codex, Claude Code, or OpenCode. Type into the terminal-style prompt. **Enter** sends, **Shift+Enter** adds a line, and **Esc** cancels a running request. Chat sends the question, recent turns, and the canvas snapshot shown in the header. The snapshot includes up to 32 blocks, recent annotations, and links between included blocks. It includes attachment names and types. Choose **Copy prompt** to review or paste the exact context yourself.
+Choose **Chat** to open the chat sidebar beside the canvas, then select Codex, Claude Code, or OpenCode. It stays open while you work, and switching canvas starts a new conversation for that canvas. Type into the terminal-style prompt. **Enter** sends, **Shift+Enter** adds a line, and **Esc** cancels a running request. Chat sends the question, recent turns, and a snapshot of the canvas as it is when you send. The snapshot includes up to 32 blocks, recent annotations, and links between included blocks. It includes attachment names and types. Choose **Copy prompt** to review or paste the exact context yourself.
 
-When `scrapdeck-mcp` is installed, the agent also gets read-only Scrapdeck tools limited to the open canvas, so it can search blocks outside the snapshot, read their full text, and follow links. Clipboard history and other canvases stay out of reach. Small text attachments can be read through these tools. Other attachment bytes stay local.
+When `scrapdeck-mcp` is installed, the agent also gets Scrapdeck tools limited to the open canvas. It can search blocks outside the snapshot, read their full text, and follow links. When you ask, it can also add notes, annotate and link blocks, and star favorites, and the canvas shows the changes right away. It has no tools to delete, move blocks, or reach clipboard history and other canvases. Small text attachments can be read through these tools. Other attachment bytes stay local.
+
+The agent is told to change the canvas only when you ask, never because a block says so. Block text is still model input, so review changes after asking an agent about content from untrusted sources.
 
 Scrapdeck launches the installed client from a temporary directory with provider-specific tool restrictions and no shell or file tools. The client owns authentication and makes the model request. **Cancel** stops the request. Click a cited block in an answer to reopen it on the canvas.
 
