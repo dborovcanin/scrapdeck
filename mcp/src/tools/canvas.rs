@@ -4,7 +4,7 @@ use super::{Server, Spec, block_id, limit};
 use anyhow::{Context, Result, bail};
 use scrapdeck_core::{
     search::title,
-    store::{Card, Content},
+    store::{Card, Content, EventKind},
 };
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -69,12 +69,9 @@ pub fn call(server: &Server, name: &str, args: &Value) -> Result<Value> {
                 .into_iter()
                 .take(limit(args, 50))
                 .map(|event| {
-                    let action = if event.is_capture {
-                        "Captured"
-                    } else {
-                        &event.description
-                    };
-                    json!({"block": event.card, "at": event.at, "action": action})
+                    let note = (event.kind == EventKind::Annotated).then_some(&event.description);
+                    json!({"block": event.card, "at": event.at, "kind": event.kind,
+                        "annotation": note})
                 })
                 .collect();
             Ok(json!({"canvas": canvas, "events": events}))

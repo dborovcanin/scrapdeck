@@ -2047,7 +2047,7 @@ impl Workspace {
                         div()
                             .min_w_0()
                             .truncate()
-                            .text_color(if event.is_capture {
+                            .text_color(if event.is_capture() {
                                 colors.foreground
                             } else {
                                 colors.muted_foreground
@@ -2110,12 +2110,12 @@ impl Workspace {
                                         div()
                                             .flex_1()
                                             .min_w_0()
-                                            .text_size(if event.is_capture {
+                                            .text_size(if event.is_capture() {
                                                 px(14.)
                                             } else {
                                                 px(12.)
                                             })
-                                            .when(!event.is_capture, |details| {
+                                            .when(!event.is_capture(), |details| {
                                                 details.child(
                                                     div()
                                                         .mb_1()

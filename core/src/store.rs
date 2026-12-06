@@ -107,12 +107,47 @@ impl Content {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EventKind {
+    Captured,
+    Annotated,
+    Deleted,
+    Restored,
+}
+
+impl EventKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Captured => "captured",
+            Self::Annotated => "annotated",
+            Self::Deleted => "deleted",
+            Self::Restored => "restored",
+        }
+    }
+
+    fn parse(value: &str) -> Self {
+        match value {
+            "captured" => Self::Captured,
+            "deleted" => Self::Deleted,
+            "restored" => Self::Restored,
+            _ => Self::Annotated,
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Event {
     pub card: Uuid,
     pub at: Timestamp,
     pub description: String,
-    pub is_capture: bool,
+    pub kind: EventKind,
+}
+
+impl Event {
+    pub fn is_capture(&self) -> bool {
+        self.kind == EventKind::Captured
+    }
 }
 
 #[derive(Clone)]
@@ -346,7 +381,14 @@ impl Store {
                 card.y
             ],
         )?;
-        event(&tx, space, card.id, card.captured_at, "Captured")?;
+        event(
+            &tx,
+            space,
+            card.id,
+            card.captured_at,
+            EventKind::Captured,
+            "Captured",
+        )?;
         tx.commit()?;
         Ok(())
     }
@@ -417,7 +459,7 @@ impl Store {
             anyhow::ensure!(inserted == 1, "This capture is no longer in the canvas.");
             tx.last_insert_rowid()
         };
-        event(&tx, space, card, Utc::now(), &text)?;
+        event(&tx, space, card, Utc::now(), EventKind::Annotated, &text)?;
         tx.commit()?;
         Ok(Annotation { id, body: text })
     }
@@ -437,7 +479,14 @@ impl Store {
     pub fn delete_card(&self, space: Uuid, card: Uuid) -> Result<()> {
         let mut db = self.db.lock().unwrap();
         let tx = db.transaction()?;
-        event(&tx, space, card, Utc::now(), "Deleted capture")?;
+        event(
+            &tx,
+            space,
+            card,
+            Utc::now(),
+            EventKind::Deleted,
+            "Deleted capture",
+        )?;
         let changed = tx.execute(
             "UPDATE cards SET deleted_seq = ?1
              WHERE id = ?2 AND space = ?3 AND deleted_seq IS NULL",
@@ -475,7 +524,14 @@ impl Store {
             let mut rows = query.query([&card_id])?;
             read_card(rows.next()?.context("Missing capture")?, annotations)?
         };
-        event(&tx, space, card, Utc::now(), "Restored capture")?;
+        event(
+            &tx,
+            space,
+            card,
+            Utc::now(),
+            EventKind::Restored,
+            "Restored capture",
+        )?;
         let next = latest_deleted(&tx, &space_id)?;
         tx.commit()?;
         Ok((restored, next))
@@ -512,8 +568,7 @@ impl Store {
     pub fn timeline(&self, space: Uuid) -> Result<Vec<Event>> {
         let db = self.reader.lock().unwrap();
         let mut statement = db.prepare(
-            "SELECT card, occurred_at, description,
-                    description = 'Captured' AND seq = MIN(seq) OVER (PARTITION BY card)
+            "SELECT card, occurred_at, description, kind
              FROM events WHERE space = ?1
              ORDER BY occurred_at DESC, seq DESC",
         )?;
@@ -524,7 +579,7 @@ impl Store {
                 card: Uuid::parse_str(row.get_ref(0)?.as_str()?)?,
                 at: row.get_ref(1)?.as_str()?.parse()?,
                 description: row.get(2)?,
-                is_capture: row.get(3)?,
+                kind: EventKind::parse(row.get_ref(3)?.as_str()?),
             });
         }
         Ok(result)
@@ -686,10 +741,24 @@ fn latest_deleted(db: &Connection, space: &str) -> Result<Option<Uuid>> {
     Ok(id.map(|id| Uuid::parse_str(&id)).transpose()?)
 }
 
-fn event(db: &Connection, space: Uuid, id: Uuid, time: Timestamp, description: &str) -> Result<()> {
+fn event(
+    db: &Connection,
+    space: Uuid,
+    id: Uuid,
+    time: Timestamp,
+    kind: EventKind,
+    description: &str,
+) -> Result<()> {
     db.execute(
-        "INSERT INTO events (space, card, occurred_at, description) VALUES (?1, ?2, ?3, ?4)",
-        params![space.to_string(), id.to_string(), stamp(time), description],
+        "INSERT INTO events (space, card, occurred_at, kind, description)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            space.to_string(),
+            id.to_string(),
+            stamp(time),
+            kind.as_str(),
+            description
+        ],
     )?;
     Ok(())
 }
@@ -844,7 +913,8 @@ mod tests {
         {
             let db = store.db.lock().unwrap();
             db.execute_batch(
-                "DROP TRIGGER cards_indexed;
+                "ALTER TABLE events DROP COLUMN kind;
+                DROP TRIGGER cards_indexed;
                 DROP TRIGGER cards_reindexed;
                 DROP TRIGGER cards_unindexed;
                 DROP VIEW card_text;
@@ -882,6 +952,8 @@ mod tests {
         let timeline = store.timeline(space.id)?;
         assert_eq!(timeline[0].description, "Revised note");
         assert_eq!(timeline[1].description, "Second note");
+        assert_eq!(timeline[1].kind, EventKind::Annotated);
+        assert!(timeline[2].is_capture());
         Ok(())
     }
 
@@ -1017,9 +1089,9 @@ mod tests {
         assert_eq!(restored.x, 300.);
         let events = store.timeline(space.id)?;
         assert_eq!(events[0].description, "Captured");
-        assert!(!events[0].is_capture);
+        assert!(!events[0].is_capture());
         assert_eq!(events[1].description, "What mattered");
-        assert!(events[2].is_capture);
+        assert!(events[2].is_capture());
         Ok(())
     }
 }

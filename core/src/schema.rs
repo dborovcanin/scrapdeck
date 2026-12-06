@@ -2,7 +2,7 @@ use anyhow::{Result, bail};
 use rusqlite::{Connection, TransactionBehavior};
 
 /// Each entry upgrades the library by one `user_version`.
-const MIGRATIONS: [&str; 5] = [
+const MIGRATIONS: [&str; 6] = [
     "CREATE TABLE spaces (id TEXT PRIMARY KEY, name TEXT NOT NULL);
     CREATE TABLE cards (
         id TEXT PRIMARY KEY,
@@ -95,6 +95,12 @@ const MIGRATIONS: [&str; 5] = [
             JOIN cards ON cards.rowid = card_text.rowid WHERE cards.id = new.card;
         DELETE FROM search_dirty WHERE card = new.card;
     END;",
+    // Events record what happened in `kind`. `description` holds an annotation's text.
+    "ALTER TABLE events ADD COLUMN kind TEXT NOT NULL DEFAULT 'annotated';
+    UPDATE events SET kind = 'captured' WHERE description = 'Captured'
+        AND seq = (SELECT min(seq) FROM events first WHERE first.card = events.card);
+    UPDATE events SET kind = 'deleted' WHERE description = 'Deleted capture';
+    UPDATE events SET kind = 'restored' WHERE description = 'Restored capture';",
 ];
 
 pub const VERSION: usize = MIGRATIONS.len();
