@@ -1,6 +1,6 @@
 # Scrapdeck
 
-Scrapdeck is a local-first desktop scratchpad built with Rust and GPUI. Paste a thought or screenshot, drop in a file, add an optional note, and get back to what you were doing. Give each project its own canvas, link related blocks, and revisit what you saved in its timeline. Coding agents can search and add to the same library through MCP.
+Scrapdeck is a local-first desktop scratchpad built with Rust and GPUI. Paste a thought or screenshot, drop in a file, add an optional note, and get back to what you were doing. Give each project its own canvas, link related blocks, and revisit what you saved in its timeline. A clipboard history with a Rofi-style picker keeps everything you copy a keystroke away. Coding agents can search and add to the same library through MCP.
 
 ## Getting started
 
@@ -68,9 +68,9 @@ scrapdeck-capture status
 
 Stop it with `systemctl --user stop scrapdeck-capture.service`, or `disable --now` to stop starting it. Its unit is separate from `scrapdeck.service`, which keeps the desktop app ready to open from a shortcut or the tray.
 
-Open **Clipboard history** with **Ctrl+Shift+H** or run `scrapdeck --history` from a desktop shortcut. Search, use the arrow keys to select a result, and press **Enter** to copy it. Images show thumbnails.
+Open **Clipboard history** with **Ctrl+Shift+H** or run `scrapdeck --history` from a desktop shortcut. Search, use the arrow keys to select a result, and press **Enter** to copy it. Images show thumbnails. The list updates as you copy.
 
-To put clipboard items on a canvas, choose **Clipboard** in the canvas toolbar. The sidebar lists recent items with search and thumbnails, and refreshes when you return to the window. Drag an item onto the canvas to place it there, or double-click it to add it in the next free spot. Images and paths to existing local files are imported as attachments. The resulting block survives deletion of the source file or history entry.
+To put clipboard items on a canvas, choose **Clipboard** in the canvas toolbar. The sidebar lists recent items with search and thumbnails, and updates as you copy. Drag an item onto the canvas to place it there, or double-click it to add it in the next free spot. Images and paths to existing local files are imported as attachments. The resulting block survives deletion of the source file or history entry.
 
 The service stores text, links, file paths, and the original bytes of PNG clipboard images. It caps individual text items at 1 MiB and PNGs at 16 MiB and 16 megapixels. Up to 1,000 entries share a 32 MiB text and search-index budget and a 128 MiB budget for images and thumbnails. The service skips clipboard offers carrying a supported sensitive hint. Unmarked clipboard content may be saved. **Pause** persists across restarts. **Clear** deletes saved history. The history database lives in `$XDG_DATA_HOME/scrapdeck-capture` (default `~/.local/share/scrapdeck-capture`). Raw history is outside the canvas chat context.
 
@@ -112,12 +112,13 @@ Scripts and local agents can use `list` to find relevant entries and `get ID` to
 - Open **Info** by double-clicking a block or with its info icon to view the capture and add or edit annotations. While Info is open it follows the selected block.
 - **Ctrl+Z** undoes moves, added and deleted blocks, and link changes on the open canvas; **Ctrl+Shift+Z** or **Ctrl+Y** redoes them. The history lasts for the session.
 - Drag the connector on a block’s right edge to another block. The link is saved at once and a label field opens on the arrow. Type how the blocks relate and press **Enter**, or **Esc** to leave it unlabelled. The canvas routes a directional arrow between the blocks and shows the label on the line. Click the label to edit it, or use the bin button in the field to remove the link. You can also click the connector or choose **Link to block** from the block’s context menu, then click the target.
+- Star a block with **Add to favorites** in Info or **Ctrl+D** while it is open. Starred blocks from every canvas are listed under **Favorites** in the sidebar; click one to jump to it.
 - A block’s **Info** lists its links. Click one to open the other block, or its label to edit it. **Link to…**, or **Ctrl+L** with the block open, picks a target on the same canvas by search.
 - Press **Ctrl+K**, or **/** on the canvas, to search every canvas. Search matches the start of words in block text, URLs, file names, annotations, and link labels. Use the arrow keys and **Enter** to open a result. An empty search lists the newest blocks.
 - Pan in any direction with a trackpad, the middle mouse button, or **Pan** and a left-button drag. Press **H** to toggle Pan. On a mouse wheel, hold Shift to pan horizontally. Hold Ctrl while scrolling to zoom at the pointer. Use **Fit** or **Home** to bring the board back into view. Each canvas remembers its zoom level.
 - Right-click a block or use its Info panel to **Delete block**. **Undo delete** restores the latest deleted block in that canvas, even after restarting.
 - Open **Timeline** to review captures, annotations, deletions, and restores by day. Click a row for a live block to see its source.
-- Use **Ctrl+N** for a text note, **Ctrl+V** for paste on the canvas, **Ctrl+Shift+V** to capture from an edit field, and **Ctrl+Enter** to save the active editor. Use **Esc** to close the detail pane, then hide the window.
+- Use **Ctrl+N** for a text note, **Ctrl+V** for paste on the canvas, **Ctrl+Shift+V** to capture from an edit field, and **Ctrl+Enter** to save the active editor. **Esc** closes the open field or detail pane, then clears the selection, then hides the window.
 
 ## Chat with an agent
 
@@ -146,7 +147,7 @@ codex mcp add scrapdeck -- scrapdeck-mcp
 
 For OpenCode, add `"mcp": {"scrapdeck": {"type": "local", "command": ["scrapdeck-mcp"]}}` to its config.
 
-The agent can then search blocks, list and read canvases, open a block with its annotations and links, review a canvas timeline, add notes, annotate and link blocks, create canvases, and search or save clipboard history. A running desktop app shows its changes right away. Attached files are reported with their local path, and small text files are included inline.
+The agent can then search blocks, list and read canvases, open a block with its annotations and links, review a canvas timeline, add notes, annotate, link, and star blocks, list favorites, create canvases, and search or save clipboard history. A running desktop app shows its changes right away. Attached files are reported with their local path, and small text files are included inline.
 
 | Option | Effect |
 | --- | --- |
@@ -171,6 +172,7 @@ After installing, this Sway binding opens Scrapdeck or summons its existing wind
 for_window [app_id="^scrapdeck$"] floating enable
 bindsym $mod+Shift+b exec scrapdeck
 bindsym $mod+Shift+h exec scrapdeck --history
+bindsym $mod+v exec scrapdeck --pick
 ```
 
 ### Optional desktop service
@@ -238,7 +240,7 @@ cargo clippy --workspace --locked --all-targets -- -D warnings
 
 ## Status
 
-Linux/Sway is the first target. The build, storage, search, MCP, and headless UI tests cover core capture, search, linking, and editing flows. Native macOS and Windows, compositor-specific behavior, and large-canvas performance still need qualification. See [the PRD](PRD.md) for collections and the remaining work.
+Linux/Sway is the first target. The build, storage, search, MCP, and headless UI tests cover core capture, search, linking, favorites, selection, undo, and editing flows. Native macOS and Windows, compositor-specific behavior, and large-canvas performance still need qualification. See [the PRD](PRD.md) for collections and the remaining work.
 
 ## License
 
