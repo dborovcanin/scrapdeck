@@ -5,7 +5,7 @@ use crate::{
 use gpui::prelude::*;
 use gpui::*;
 use gpui_component::{
-    ActiveTheme as _, IndexPath, Sizable as _,
+    ActiveTheme as _, Disableable as _, IndexPath, Sizable as _,
     button::{Button, ButtonVariants as _},
     input::{InputEvent, Textarea, TextareaState},
     select::{Select, SelectState},
@@ -26,6 +26,8 @@ struct Turn {
     provider: Provider,
     citations: Vec<(Uuid, String)>,
     excerpts: bool,
+    /// Saved to the canvas as a block.
+    saved: bool,
 }
 
 fn resolve_citations(store: &Store, canvas: Uuid, answer: &str) -> Vec<(Uuid, String)> {
@@ -69,6 +71,18 @@ type OpenSource = Rc<dyn Fn(Uuid, &mut Window, &mut App)>;
 pub struct SendRequested;
 
 impl EventEmitter<SendRequested> for ChatPane {}
+
+/// The user asked to keep an answer on the canvas. The workspace saves it and answers with
+/// [`ChatPane::mark_saved`].
+pub struct SaveAnswer {
+    pub turn: usize,
+    pub answer: String,
+    /// The block's annotation: which provider answered which question.
+    pub note: String,
+    pub citations: Vec<Uuid>,
+}
+
+impl EventEmitter<SaveAnswer> for ChatPane {}
 
 pub struct ChatPane {
     provider: Entity<SelectState<Vec<Provider>>>,
@@ -122,6 +136,13 @@ impl ChatPane {
             status: None,
             scroll: ScrollHandle::new(),
             open_source,
+        }
+    }
+
+    pub fn mark_saved(&mut self, turn: usize, cx: &mut Context<Self>) {
+        if let Some(turn) = self.turns.get_mut(turn) {
+            turn.saved = true;
+            cx.notify();
         }
     }
 
@@ -257,6 +278,7 @@ impl ChatPane {
                         provider,
                         citations,
                         excerpts: pending.excerpts,
+                        saved: false,
                     }),
                     failure => {
                         let message = failure.ok().and_then(Result::err).map_or_else(
@@ -378,6 +400,27 @@ impl Render for ChatPane {
                     })
                     .children(self.turns.iter().enumerate().map(|(index, turn)| {
                         let answer = turn.answer.clone();
+                        let save_answer = Button::new(("save-answer", index))
+                            .small()
+                            .ghost()
+                            .label(if turn.saved { "Saved" } else { "Save as block" })
+                            .tooltip("Keep this answer on the canvas, linked to its sources")
+                            .disabled(turn.saved)
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let Some(turn) = this.turns.get(index) else {
+                                    return;
+                                };
+                                cx.emit(SaveAnswer {
+                                    turn: index,
+                                    answer: turn.answer.to_string(),
+                                    note: format!(
+                                        "{} answer to: {}",
+                                        turn.provider.label(),
+                                        turn.question
+                                    ),
+                                    citations: turn.citations.iter().map(|(id, _)| *id).collect(),
+                                });
+                            }));
                         div()
                             .id(("chat-turn", index))
                             .mb_5()
@@ -395,15 +438,23 @@ impl Render for ChatPane {
                                             .child(format!("• {}", turn.provider.label())),
                                     )
                                     .child(
-                                        Button::new("copy-answer")
-                                            .small()
-                                            .ghost()
-                                            .label("Copy answer")
-                                            .on_click(move |_, _, cx| {
-                                                cx.write_to_clipboard(ClipboardItem::new_string(
-                                                    answer.to_string(),
-                                                ))
-                                            }),
+                                        div()
+                                            .flex()
+                                            .gap_1()
+                                            .child(save_answer)
+                                            .child(
+                                                Button::new("copy-answer")
+                                                    .small()
+                                                    .ghost()
+                                                    .label("Copy answer")
+                                                    .on_click(move |_, _, cx| {
+                                                        cx.write_to_clipboard(
+                                                            ClipboardItem::new_string(
+                                                                answer.to_string(),
+                                                            ),
+                                                        )
+                                                    }),
+                                            ),
                                     ),
                             )
                             .child(div().px_3().mt_1().child(turn.answer.clone()))

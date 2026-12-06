@@ -597,6 +597,46 @@ impl Store {
         )?)
     }
 
+    /// Saves an agent's answer as a text block below the others, with `note` as its annotation
+    /// and a "cites" link to each cited block still on the canvas, all in one transaction.
+    pub fn append_answer(
+        &self,
+        space: Uuid,
+        text: String,
+        note: String,
+        cites: &[Uuid],
+    ) -> Result<(Card, Vec<BlockLink>)> {
+        anyhow::ensure!(!text.trim().is_empty(), "The answer is empty.");
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (x, y) = Self::append_position(&tx, space)?;
+        let mut card = Card {
+            id: Uuid::new_v4(),
+            captured_at: Utc::now(),
+            content: Content::Text { text },
+            annotations: Vec::new(),
+            x,
+            y,
+        };
+        Self::insert_card(&tx, space, &card)?;
+        card.annotations
+            .push(Self::write_annotation(&tx, space, card.id, None, note)?);
+        let mut links = Vec::new();
+        for &target in cites {
+            let link = BlockLink {
+                source: card.id,
+                target,
+                label: "cites".into(),
+            };
+            // A cited block deleted since the answer is left out rather than failing the save.
+            if Self::put_link(&tx, space, &link).is_ok() {
+                links.push(link);
+            }
+        }
+        tx.commit()?;
+        Ok((card, links))
+    }
+
     /// Adds a text or link block below the existing blocks, for agents and scripts.
     pub fn add_text(&self, space: Uuid, text: String, annotation: Option<String>) -> Result<Card> {
         anyhow::ensure!(!text.trim().is_empty(), "Enter some text.");
@@ -1024,6 +1064,30 @@ fn event(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn saved_answers_link_only_to_live_cited_blocks() -> Result<()> {
+        let library = tempfile::tempdir()?;
+        let store = Store::open(library.path().into())?;
+        let canvas = store.create("Inbox".into())?.id;
+        let kept = store.add_text(canvas, "evidence".into(), None)?;
+        let gone = store.add_text(canvas, "removed".into(), None)?;
+        store.delete_card(canvas, gone.id)?;
+        let (card, links) = store.append_answer(
+            canvas,
+            "https://example.com is cited".into(),
+            "Codex answer to: why?".into(),
+            &[kept.id, gone.id, Uuid::new_v4()],
+        )?;
+        assert!(matches!(card.content, Content::Text { .. }));
+        assert_eq!(card.annotations[0].body, "Codex answer to: why?");
+        assert_eq!(links.len(), 1);
+        assert_eq!((links[0].source, links[0].target), (card.id, kept.id));
+        let space = &store.load()?[0];
+        assert!(space.cards.iter().any(|block| block.id == card.id));
+        assert_eq!(space.links.len(), 1);
+        Ok(())
+    }
+
     #[test]
     fn canvas_page_keeps_only_visible_links_and_requested_blocks() -> Result<()> {
         let library = tempfile::tempdir()?;

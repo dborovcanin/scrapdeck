@@ -464,6 +464,12 @@ impl Workspace {
             |this, _, _: &chat::SendRequested, window, cx| this.send_chat(window, cx),
         )
         .detach();
+        cx.subscribe_in(
+            &chat,
+            window,
+            |this, _, request: &chat::SaveAnswer, window, cx| this.save_answer(request, window, cx),
+        )
+        .detach();
         Self {
             writer: writer::Writer::new(store.clone(), window, cx),
             reload_revision: 0,
@@ -739,6 +745,37 @@ impl Workspace {
         self.chat.update(cx, |chat, cx| {
             chat.send(self.space(), self.store.clone(), window, cx)
         });
+    }
+
+    /// Keeps a chat answer on its canvas as a block linked to the blocks it cites.
+    fn save_answer(&mut self, request: &chat::SaveAnswer, window: &Window, cx: &mut Context<Self>) {
+        let canvas = self.space().id;
+        let (turn, text, note) = (request.turn, request.answer.clone(), request.note.clone());
+        let cites = request.citations.clone();
+        self.reload_revision += 1;
+        let reply = self
+            .writer
+            .submit(move |store| store.append_answer(canvas, text, note, &cites));
+        cx.spawn_in(window, async move |this, cx| {
+            let result = reply.recv().await.unwrap_or_else(|error| Err(error.into()));
+            let _ = this.update(cx, |this, cx| match result {
+                Ok((card, links)) => {
+                    let id = card.id;
+                    if let Some(space) = this.spaces.iter_mut().find(|space| space.id == canvas) {
+                        space.cards.push(card);
+                        space.links.extend(links);
+                    }
+                    this.undo.record(canvas, undo::Change::Add(vec![id]));
+                    this.chat.update(cx, |chat, cx| chat.mark_saved(turn, cx));
+                    if this.space().id == canvas {
+                        this.reveal_card(id);
+                    }
+                    this.report(false, "Answer saved as a block", cx);
+                }
+                Err(error) => this.report(true, format!("{error:#}"), cx),
+            });
+        })
+        .detach();
     }
 
     fn toggle_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -3583,6 +3620,70 @@ mod tests {
                         anyhow::ensure!(window.update(cx, |view, _, _| {
                             !view.reloading && view.spaces[0].cards[0].x == 431.
                         })?);
+                        anyhow::Ok(())
+                    }
+                    .await;
+                    result_slot.replace(Some(result));
+                    cx.update(|cx| cx.quit());
+                })
+                .detach();
+            });
+        outcome
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("Window exited before completing the test"))?
+    }
+
+    #[test]
+    fn saves_a_chat_answer_as_a_linked_block() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = Store::open(root.path().into())?;
+        let space = store.create("Inbox".into())?;
+        let evidence = store.add_text(space.id, "Evidence".into(), None)?;
+        let spaces = store.load()?;
+        let outcome = Rc::new(RefCell::new(None));
+        let result_slot = outcome.clone();
+        gpui_platform::headless()
+            .with_quit_mode(QuitMode::Explicit)
+            .run(move |cx| {
+                gpui_component::init(cx);
+                bind_keys(cx);
+                let window = cx
+                    .open_window(WindowOptions::default(), |window, cx| {
+                        cx.new(|cx| {
+                            Workspace::new(store.clone(), spaces, 0, Vec::new(), window, cx)
+                        })
+                    })
+                    .unwrap();
+                cx.spawn(async move |cx| {
+                    let result = async {
+                        window.update(cx, |view, window, cx| {
+                            let request = super::chat::SaveAnswer {
+                                turn: 0,
+                                answer: "It holds because of the evidence.".into(),
+                                note: "Codex answer to: why?".into(),
+                                citations: vec![evidence.id],
+                            };
+                            view.save_answer(&request, window, cx);
+                        })?;
+                        cx.background_executor()
+                            .timer(Duration::from_millis(150))
+                            .await;
+                        window.update(cx, |view, window, cx| {
+                            let space = view.space();
+                            anyhow::ensure!(space.cards.len() == 2);
+                            anyhow::ensure!(space.links.len() == 1);
+                            anyhow::ensure!(space.links[0].target == evidence.id);
+                            view.undo_step(false, window, cx);
+                            anyhow::Ok(())
+                        })??;
+                        cx.background_executor()
+                            .timer(Duration::from_millis(150))
+                            .await;
+                        window.update(cx, |view, _, _| {
+                            anyhow::ensure!(view.space().cards.len() == 1);
+                            anyhow::Ok(())
+                        })??;
+                        anyhow::ensure!(store.load()?[0].cards.len() == 1);
                         anyhow::Ok(())
                     }
                     .await;
