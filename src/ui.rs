@@ -76,6 +76,7 @@ pub struct Workspace {
     note: Entity<TextareaState>,
     name: Entity<InputState>,
     annotation: Entity<TextareaState>,
+    editing_annotation: Option<i64>,
     pending: Vec<(Uuid, Uuid, Point<Pixels>)>,
     saving_annotation: bool,
     creating: bool,
@@ -135,6 +136,7 @@ impl Workspace {
             name: cx.new(|cx| InputState::new(window, cx).placeholder("Space name")),
             annotation: cx
                 .new(|cx| TextareaState::new(window, cx).placeholder("Why did you save this?")),
+            editing_annotation: None,
             pending: Vec::new(),
             saving_annotation: false,
             creating: false,
@@ -166,13 +168,13 @@ impl Workspace {
     }
 
     fn set_panel(&mut self, panel: Panel, window: &mut Window, cx: &mut Context<Self>) {
-        if let Panel::Card(id) = panel {
-            let Some(card) = self.space().cards.iter().find(|card| card.id == id) else {
-                return;
-            };
-            let annotation = card.annotation.clone();
-            self.annotation
-                .update(cx, |state, cx| state.set_value(annotation, window, cx));
+        if let Panel::Card(id) = panel
+            && !self.space().cards.iter().any(|card| card.id == id)
+        {
+            return;
+        }
+        if self.panel != panel {
+            self.reset_annotation(window, cx);
         }
         self.panel = panel;
         match panel {
@@ -181,6 +183,12 @@ impl Workspace {
             _ => self.focus.focus(window, cx),
         }
         cx.notify();
+    }
+
+    fn reset_annotation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.editing_annotation = None;
+        self.annotation
+            .update(cx, |state, cx| state.set_value("", window, cx));
     }
 
     fn switch(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
@@ -265,19 +273,24 @@ impl Workspace {
             }
             Panel::Card(id) if !self.saving_annotation => {
                 let text = self.annotation.read(cx).value().to_string();
+                if text.trim().is_empty() {
+                    self.report(true, "Enter an annotation", cx);
+                    return;
+                }
                 let space = self.space().id;
                 let store = self.store.clone();
+                let editing = self.editing_annotation;
                 self.saving_annotation = true;
-                let task = cx.background_spawn(async move {
-                    store.annotate(space, id, &text)?;
-                    anyhow::Ok(text)
-                });
+                let task =
+                    cx.background_spawn(
+                        async move { store.save_annotation(space, id, editing, text) },
+                    );
                 cx.spawn_in(window, async move |this, cx| {
                     let result = task.await;
                     let _ = this.update_in(cx, |this, window, cx| {
                         this.saving_annotation = false;
                         match result {
-                            Ok(text) => {
+                            Ok(annotation) => {
                                 if let Some(card) = this
                                     .spaces
                                     .iter_mut()
@@ -286,7 +299,19 @@ impl Workspace {
                                         item.cards.iter_mut().find(|card| card.id == id)
                                     })
                                 {
-                                    card.annotation = text;
+                                    if let Some(saved) = card
+                                        .annotations
+                                        .iter_mut()
+                                        .find(|saved| saved.id == annotation.id)
+                                    {
+                                        *saved = annotation;
+                                    } else {
+                                        card.annotations.push(annotation);
+                                    }
+                                }
+                                if this.panel == Panel::Card(id) && this.space().id == space {
+                                    this.reset_annotation(window, cx);
+                                    this.focus.focus(window, cx);
                                 }
                                 if this.space().id == space && this.timeline.is_some() {
                                     this.load_timeline(window, cx);
@@ -298,6 +323,7 @@ impl Workspace {
                     });
                 })
                 .detach();
+                cx.notify();
             }
             _ => {}
         }
@@ -473,7 +499,7 @@ impl Workspace {
                         id,
                         captured_at: at,
                         content,
-                        annotation: String::new(),
+                        annotations: Vec::new(),
                         x: position.x.into(),
                         y: position.y.into(),
                     };
@@ -780,13 +806,13 @@ impl Workspace {
                     .overflow_hidden()
                     .child(excerpt(card.content.label(), 160)),
             )
-            .when(!card.annotation.is_empty(), |tile| {
+            .when_some(card.annotations.last(), |tile, annotation| {
                 tile.child(
                     div()
                         .text_xs()
                         .text_color(colors.muted_foreground)
                         .overflow_hidden()
-                        .child(excerpt(&card.annotation, 75)),
+                        .child(excerpt(&annotation.body, 75)),
                 )
             })
     }
@@ -855,7 +881,7 @@ impl Workspace {
             Panel::Closed => "",
             Panel::Write => "New text",
             Panel::Space => "New space",
-            Panel::Card(_) => "Capture",
+            Panel::Card(_) => "Info",
         };
         let mut section = div()
             .id("inspector")
@@ -941,27 +967,89 @@ impl Workspace {
                                 .mb_2()
                                 .text_sm()
                                 .font_weight(FontWeight::MEDIUM)
-                                .child("Annotation"),
+                                .child("Annotations"),
                         )
-                        .child(Textarea::new(&self.annotation).h(px(108.)))
-                        .child(
-                            button(
-                                cx,
-                                "save-annotation",
-                                if self.saving_annotation {
-                                    "Saving…"
-                                } else {
-                                    "Save annotation"
-                                },
-                                true,
-                            )
-                            .mt_3()
-                            .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
-                        );
+                        .children(card.annotations.iter().map(|annotation| {
+                            let annotation_id = annotation.id;
+                            let body = annotation.body.clone();
+                            let mut item = div()
+                                .rounded_md()
+                                .border_1()
+                                .border_color(colors.border)
+                                .mb_2()
+                                .p_2();
+                            if self.editing_annotation == Some(annotation_id) {
+                                item = item.child(self.annotation_editor(cx));
+                            } else {
+                                item = item.child(div().text_sm().child(body.clone()));
+                                if !self.saving_annotation {
+                                    item = item.child(
+                                        button(
+                                            cx,
+                                            ("edit-annotation", annotation_id as usize),
+                                            "Edit",
+                                            false,
+                                        )
+                                        .mt_2()
+                                        .on_click(
+                                            cx.listener(move |this, _, window, cx| {
+                                                this.editing_annotation = Some(annotation_id);
+                                                this.annotation.update(cx, |state, cx| {
+                                                    state.set_value(body.clone(), window, cx);
+                                                    state.focus(window, cx);
+                                                });
+                                                cx.notify();
+                                            }),
+                                        ),
+                                    );
+                                }
+                            }
+                            item
+                        }))
+                        .when(self.editing_annotation.is_none(), |section| {
+                            section.child(self.annotation_editor(cx))
+                        });
                 }
             }
         }
         section
+    }
+
+    fn annotation_editor(&self, cx: &mut Context<Self>) -> Div {
+        let editing = self.editing_annotation.is_some();
+        let label = if self.saving_annotation {
+            "Saving…"
+        } else if editing {
+            "Save changes"
+        } else {
+            "Add annotation"
+        };
+        div()
+            .child(
+                Textarea::new(&self.annotation)
+                    .h(px(108.))
+                    .disabled(self.saving_annotation),
+            )
+            .child(
+                div()
+                    .mt_2()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        button(cx, "save-annotation", label, true)
+                            .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
+                    )
+                    .when(editing && !self.saving_annotation, |actions| {
+                        actions.child(button(cx, "cancel-annotation", "Cancel", false).on_click(
+                            cx.listener(|this, _, window, cx| {
+                                this.reset_annotation(window, cx);
+                                this.focus.focus(window, cx);
+                                cx.notify();
+                            }),
+                        ))
+                    }),
+            )
     }
 }
 

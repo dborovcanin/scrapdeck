@@ -3,6 +3,7 @@ use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashMap,
     fs::{self, File},
     io::{self, Read},
     path::{Path, PathBuf},
@@ -24,9 +25,15 @@ pub struct Card {
     pub id: Uuid,
     pub captured_at: Timestamp,
     pub content: Content,
-    pub annotation: String,
+    pub annotations: Vec<Annotation>,
     pub x: f32,
     pub y: f32,
+}
+
+#[derive(Clone)]
+pub struct Annotation {
+    pub id: i64,
+    pub body: String,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -133,8 +140,23 @@ impl Store {
                 PRAGMA user_version = 1;
                 COMMIT;",
             )?,
-            1 => {}
+            1 | 2 => {}
             _ => bail!("This library was created by a newer Scrapdeck version."),
+        }
+        if version < 2 {
+            db.execute_batch(
+                "BEGIN IMMEDIATE;
+                CREATE TABLE annotations (
+                    seq INTEGER PRIMARY KEY,
+                    card TEXT NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
+                    body TEXT NOT NULL
+                );
+                CREATE INDEX annotations_by_card ON annotations(card, seq);
+                INSERT INTO annotations (card, body)
+                    SELECT id, annotation FROM cards WHERE annotation <> '';
+                PRAGMA user_version = 2;
+                COMMIT;",
+            )?;
         }
         Ok(Self {
             root,
@@ -189,23 +211,40 @@ impl Store {
         let db = self.db.lock().unwrap();
         let mut spaces_query = db.prepare("SELECT id, name FROM spaces ORDER BY rowid")?;
         let mut cards_query = db.prepare(
-            "SELECT id, captured_at, content, annotation, x, y FROM cards WHERE space = ?1 ORDER BY rowid",
+            "SELECT id, captured_at, content, x, y FROM cards WHERE space = ?1 ORDER BY rowid",
+        )?;
+        let mut annotations_query = db.prepare(
+            "SELECT annotations.card, annotations.seq, annotations.body FROM annotations
+             JOIN cards ON cards.id = annotations.card WHERE cards.space = ?1
+             ORDER BY annotations.card, annotations.seq",
         )?;
         let mut result = Vec::new();
         for space in
             spaces_query.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get(1)?)))?
         {
             let (id, name) = space?;
+            let mut annotations = HashMap::<String, Vec<Annotation>>::new();
+            let mut notes = annotations_query.query([&id])?;
+            while let Some(note) = notes.next()? {
+                annotations
+                    .entry(note.get(0)?)
+                    .or_default()
+                    .push(Annotation {
+                        id: note.get(1)?,
+                        body: note.get(2)?,
+                    });
+            }
             let mut cards = Vec::new();
             let mut rows = cards_query.query([&id])?;
             while let Some(row) = rows.next()? {
+                let card_id = row.get_ref(0)?.as_str()?;
                 cards.push(Card {
-                    id: Uuid::parse_str(row.get_ref(0)?.as_str()?)?,
+                    id: Uuid::parse_str(card_id)?,
                     captured_at: row.get_ref(1)?.as_str()?.parse()?,
                     content: serde_json::from_str(row.get_ref(2)?.as_str()?)?,
-                    annotation: row.get(3)?,
-                    x: row.get(4)?,
-                    y: row.get(5)?,
+                    annotations: annotations.remove(card_id).unwrap_or_default(),
+                    x: row.get(3)?,
+                    y: row.get(4)?,
                 });
             }
             result.push(Space {
@@ -278,28 +317,43 @@ impl Store {
         Ok(())
     }
 
-    pub fn annotate(&self, space: Uuid, id: Uuid, text: &str) -> Result<()> {
+    pub fn save_annotation(
+        &self,
+        space: Uuid,
+        card: Uuid,
+        annotation_id: Option<i64>,
+        text: String,
+    ) -> Result<Annotation> {
+        anyhow::ensure!(!text.trim().is_empty(), "Enter an annotation.");
         let mut db = self.db.lock().unwrap();
         let tx = db.transaction()?;
-        if tx.execute(
-            "UPDATE cards SET annotation = ?1 WHERE id = ?2 AND space = ?3 AND annotation <> ?1",
-            params![text, id.to_string(), space.to_string()],
-        )? > 0
-        {
-            event(
-                &tx,
-                space,
-                id,
-                Utc::now(),
-                if text.is_empty() {
-                    "Cleared annotation"
-                } else {
-                    text
-                },
+        let id = if let Some(id) = annotation_id {
+            let previous: String = tx.query_row(
+                "SELECT annotations.body FROM annotations JOIN cards ON cards.id = annotations.card
+                 WHERE annotations.seq = ?1 AND cards.id = ?2 AND cards.space = ?3",
+                params![id, card.to_string(), space.to_string()],
+                |row| row.get(0),
+            ).optional()?.context("This annotation is no longer in the canvas.")?;
+            if previous == text {
+                return Ok(Annotation { id, body: text });
+            }
+            tx.execute(
+                "UPDATE annotations SET body = ?1 WHERE seq = ?2",
+                params![text, id],
             )?;
-        }
+            id
+        } else {
+            let inserted = tx.execute(
+                "INSERT INTO annotations (card, body)
+                 SELECT id, ?1 FROM cards WHERE id = ?2 AND space = ?3",
+                params![text, card.to_string(), space.to_string()],
+            )?;
+            anyhow::ensure!(inserted == 1, "This capture is no longer in the canvas.");
+            tx.last_insert_rowid()
+        };
+        event(&tx, space, card, Utc::now(), &text)?;
         tx.commit()?;
-        Ok(())
+        Ok(Annotation { id, body: text })
     }
 
     pub fn move_card(&self, space: Uuid, id: Uuid, x: f32, y: f32) -> Result<()> {
@@ -467,6 +521,52 @@ mod tests {
     }
 
     #[test]
+    fn migrates_existing_annotation_and_keeps_independent_revisions() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let store = Store::open(temp.path().into())?;
+        let space = store.create("Inbox".into())?;
+        let card = Card {
+            id: Uuid::new_v4(),
+            captured_at: Utc::now(),
+            content: Content::text("Capture".into()),
+            annotations: Vec::new(),
+            x: 0.,
+            y: 0.,
+        };
+        store.save(space.id, &card)?;
+        {
+            let db = store.db.lock().unwrap();
+            db.execute_batch("DROP TABLE annotations; PRAGMA user_version = 1;")?;
+            db.execute(
+                "UPDATE cards SET annotation = 'First note' WHERE id = ?1",
+                [card.id.to_string()],
+            )?;
+        }
+        drop(store);
+
+        let store = Store::open(temp.path().into())?;
+        let first = store.load()?[0].cards[0].annotations[0].clone();
+        assert_eq!(first.body, "First note");
+        let second = store.save_annotation(space.id, card.id, None, "Second note".into())?;
+        let edited =
+            store.save_annotation(space.id, card.id, Some(first.id), "Revised note".into())?;
+        assert_eq!(edited.id, first.id);
+        assert_ne!(first.id, second.id);
+        drop(store);
+
+        let store = Store::open(temp.path().into())?;
+        let loaded = store.load()?;
+        let annotations = &loaded[0].cards[0].annotations;
+        assert_eq!(annotations.len(), 2);
+        assert_eq!(annotations[0].body, "Revised note");
+        assert_eq!(annotations[1].body, "Second note");
+        let timeline = store.timeline(space.id)?;
+        assert_eq!(timeline[0].description, "Revised note");
+        assert_eq!(timeline[1].description, "Second note");
+        Ok(())
+    }
+
+    #[test]
     fn restores_committed_data_and_cleans_interrupted_imports() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let store = Store::open(temp.path().into())?;
@@ -486,12 +586,12 @@ mod tests {
             id,
             captured_at: Utc::now(),
             content,
-            annotation: String::new(),
+            annotations: Vec::new(),
             x: 20.,
             y: 40.,
         };
         store.save(space.id, &card)?;
-        store.annotate(space.id, id, "What mattered")?;
+        store.save_annotation(space.id, id, None, "What mattered".into())?;
         store.move_card(space.id, id, 300., 400.)?;
         store.select(space.id)?;
         let orphan = Uuid::new_v4().to_string();
@@ -508,7 +608,7 @@ mod tests {
         assert_eq!(store.active()?, Some(space.id));
         let restored = &store.load()?[0].cards[0];
         assert_eq!(restored.id, id);
-        assert_eq!(restored.annotation, "What mattered");
+        assert_eq!(restored.annotations[0].body, "What mattered");
         assert_eq!(restored.x, 300.);
         assert_eq!(store.timeline(space.id)?[0].description, "What mattered");
         Ok(())
