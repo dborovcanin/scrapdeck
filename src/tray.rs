@@ -3,7 +3,7 @@ use async_channel::Receiver;
 use gpui::{App, Global};
 use std::sync::Arc;
 use tray_icon::{
-    Icon, TrayIcon, TrayIconBuilder,
+    Icon, MouseButton, TrayIcon, TrayIconBuilder, TrayIconEvent,
     menu::{Menu, MenuEvent, MenuEventHandler, MenuItem, PredefinedMenuItem},
 };
 
@@ -32,7 +32,8 @@ pub fn start(cx: &mut App) -> Result<Receiver<Action>> {
     menu.append_items(&[&open, &PredefinedMenuItem::separator(), &quit])?;
     let builder = TrayIconBuilder::new()
         .with_tooltip("Scrapdeck")
-        .with_menu(Box::new(menu));
+        .with_menu(Box::new(menu))
+        .with_menu_on_left_click(false);
     #[cfg(target_os = "linux")]
     let builder = builder.with_title("Scrapdeck");
     #[cfg(target_os = "macos")]
@@ -44,6 +45,17 @@ pub fn start(cx: &mut App) -> Result<Receiver<Action>> {
     let open_id = open.id().clone();
     let quit_id = quit.id().clone();
     let (sender, receiver) = async_channel::unbounded();
+    // A left click opens Scrapdeck. The menu stays on the right button.
+    let clicks = sender.clone();
+    TrayIconEvent::set_event_handler(Some(move |event| {
+        if let TrayIconEvent::Click {
+            button: MouseButton::Left,
+            ..
+        } = event
+        {
+            let _ = clicks.try_send(Action::Open);
+        }
+    }));
     let previous_handler = MenuEvent::set_event_handler(Some(Arc::new(move |event| {
         if event.id == open_id {
             let _ = sender.try_send(Action::Open);
@@ -77,8 +89,35 @@ fn icon() -> Result<Icon> {
         }
         image::DynamicImage::ImageRgba8(notes)
     };
+    // Trays scale the icon to the bar, so the logo's soft outer margin would make it look small.
+    // Crop to the badge with a slim border, square, at a size that stays sharp on large bars.
+    #[cfg(not(target_os = "macos"))]
+    let logo = badge(&logo);
+    const SIZE: u32 = 64;
     let rgba = logo
-        .resize_exact(32, 32, image::imageops::FilterType::Lanczos3)
+        .resize_exact(SIZE, SIZE, image::imageops::FilterType::Lanczos3)
         .into_rgba8();
-    Ok(Icon::from_rgba(rgba.into_raw(), 32, 32)?)
+    Ok(Icon::from_rgba(rgba.into_raw(), SIZE, SIZE)?)
+}
+
+/// The smallest square around the logo's opaque badge, with a slim border.
+#[cfg(not(target_os = "macos"))]
+fn badge(logo: &image::DynamicImage) -> image::DynamicImage {
+    let rgba = logo.to_rgba8();
+    let (mut left, mut top, mut right, mut bottom) = (u32::MAX, u32::MAX, 0, 0);
+    for (x, y, pixel) in rgba.enumerate_pixels() {
+        if pixel[3] > 32 {
+            (left, top) = (left.min(x), top.min(y));
+            (right, bottom) = (right.max(x), bottom.max(y));
+        }
+    }
+    if left > right {
+        return logo.clone();
+    }
+    let side = (right - left).max(bottom - top) * 104 / 100;
+    let (center_x, center_y) = ((left + right) / 2, (top + bottom) / 2);
+    let side = side.min(logo.width()).min(logo.height());
+    let x = center_x.saturating_sub(side / 2).min(logo.width() - side);
+    let y = center_y.saturating_sub(side / 2).min(logo.height() - side);
+    logo.crop_imm(x, y, side, side)
 }
