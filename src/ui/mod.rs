@@ -1,4 +1,6 @@
 mod chat;
+#[cfg(target_os = "linux")]
+mod clipboard;
 mod diagram;
 mod favorites;
 mod icons;
@@ -292,6 +294,8 @@ pub struct Workspace {
     theme_picker: Entity<SelectState<Vec<ThemePreference>>>,
     chat: Entity<ChatPane>,
     chat_open: bool,
+    /// The clipboard sidebar is open. It and chat share the right edge, one at a time.
+    clipboard_open: bool,
     #[cfg(target_os = "linux")]
     history: history::HistoryView,
     search: search::SearchView,
@@ -391,6 +395,7 @@ impl Workspace {
             theme_picker,
             chat,
             chat_open: false,
+            clipboard_open: false,
             #[cfg(target_os = "linux")]
             history: history::HistoryView::new(window, cx),
             search: search::SearchView::new(window, cx),
@@ -554,6 +559,14 @@ impl Workspace {
         self.writer.write(move |store| store.select(id));
     }
 
+    #[cfg(not(target_os = "linux"))]
+    fn accept_clips(&self, board: Stateful<Div>, _: &mut Context<Self>) -> Stateful<Div> {
+        board
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn toggle_clipboard(&mut self, _: &mut Window, _: &mut Context<Self>) {}
+
     fn send_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.chat
             .update(cx, |chat, cx| chat.send(self.space(), window, cx));
@@ -562,6 +575,7 @@ impl Workspace {
     fn toggle_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.chat_open = !self.chat_open;
         if self.chat_open {
+            self.clipboard_open = false;
             self.chat
                 .update(cx, |chat, cx| chat.set_space(self.space(), window, cx));
         } else {
@@ -1569,6 +1583,7 @@ impl Workspace {
                 }
                 cx.stop_propagation();
             }))
+            .map(|board| self.accept_clips(board, cx))
             .drag_over::<ExternalPaths>(move |style, _, _, _| {
                 style.bg(colors.primary.opacity(0.10))
             })
@@ -2727,6 +2742,22 @@ impl Render for Workspace {
                                     .flex()
                                     .gap_2()
                                     .flex_shrink_0()
+                                    .when(cfg!(target_os = "linux"), |bar| {
+                                        bar.child(
+                                            icon_button(
+                                                cx,
+                                                "clipboard",
+                                                IconName::ClipboardList,
+                                                "Clipboard",
+                                                self.clipboard_open,
+                                            )
+                                            .on_click(
+                                                cx.listener(|this, _, window, cx| {
+                                                    this.toggle_clipboard(window, cx)
+                                                }),
+                                            ),
+                                        )
+                                    })
                                     .child(
                                         icon_button(
                                             cx,
@@ -2823,6 +2854,11 @@ impl Render for Workspace {
                             })
                             .when(self.panel != Panel::Closed, |body| {
                                 body.child(self.panel(cx))
+                            })
+                            .when(self.clipboard_open, |body| {
+                                #[cfg(target_os = "linux")]
+                                let body = body.child(self.render_clipboard(cx));
+                                body
                             })
                             .when(self.chat_open, |body| {
                                 body.child(
