@@ -334,7 +334,9 @@ mod tests {
                 bind_keys(cx);
                 let window = cx
                     .open_window(WindowOptions::default(), |window, cx| {
-                        cx.new(|cx| Workspace::new(store.clone(), spaces, 0, window, cx))
+                        cx.new(|cx| {
+                            Workspace::new(store.clone(), spaces, 0, Vec::new(), window, cx)
+                        })
                     })
                     .unwrap();
                 cx.spawn(async move |cx| {
@@ -436,7 +438,9 @@ mod tests {
                 gpui_component::init(cx);
                 let window = cx
                     .open_window(WindowOptions::default(), |window, cx| {
-                        cx.new(|cx| Workspace::new(store.clone(), spaces, 0, window, cx))
+                        cx.new(|cx| {
+                            Workspace::new(store.clone(), spaces, 0, Vec::new(), window, cx)
+                        })
                     })
                     .unwrap();
                 cx.spawn(async move |cx| {

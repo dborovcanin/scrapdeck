@@ -10,6 +10,20 @@ use gpui::*;
 use scrapdeck_core::{library::Signal, store};
 use std::{cell::RefCell, fs::OpenOptions, path::PathBuf, rc::Rc};
 
+struct DesktopLifetime {
+    resident: bool,
+    picker_saves: usize,
+}
+
+impl Global for DesktopLifetime {}
+
+fn quit_if_idle(cx: &mut App) {
+    let lifetime = cx.global::<DesktopLifetime>();
+    if !lifetime.resident && lifetime.picker_saves == 0 && cx.windows().is_empty() {
+        cx.quit();
+    }
+}
+
 fn main() {
     if let Err(error) = run() {
         eprintln!("Scrapdeck: {error:#}");
@@ -89,29 +103,31 @@ fn run() -> Result<()> {
         });
         preference.apply(cx.window_appearance(), cx);
         ui::bind_keys(cx);
+        cx.set_global(DesktopLifetime {
+            resident: service,
+            picker_saves: 0,
+        });
         if !service {
-            if let Err(error) = open_requested_view(&store, view, cx) {
-                error_slot.replace(Some(error));
-                cx.quit();
-                return;
-            }
-            cx.on_window_closed(|cx, _| {
-                if cx.windows().is_empty() {
-                    cx.quit();
+            let opening = open_requested_view(&store, view, cx);
+            cx.spawn(async move |cx| {
+                if let Err(error) = opening.await {
+                    error_slot.replace(Some(error));
+                    cx.update(|cx| cx.quit());
                 }
             })
             .detach();
+            cx.on_window_closed(|cx, _| quit_if_idle(cx)).detach();
         }
         #[cfg(unix)]
         if let Some(signals) = signals {
             let store = store.clone();
             cx.spawn(async move |cx| {
                 while let Ok(signal) = signals.recv().await {
-                    let result = cx.update(|cx| match signal {
-                        Signal::Reload => reload_workspace(cx),
+                    let opening = cx.update(|cx| match signal {
+                        Signal::Reload => Task::ready(reload_workspace(cx)),
                         _ => open_requested_view(&store, signal, cx),
                     });
-                    if let Err(error) = result {
+                    if let Err(error) = opening.await {
                         eprintln!("Scrapdeck: activation failed: {error:#}");
                     }
                 }
@@ -124,11 +140,11 @@ fn run() -> Result<()> {
                 Ok(actions) => cx
                     .spawn(async move |cx| {
                         while let Ok(action) = actions.recv().await {
-                            let result = cx.update(|cx| match action {
+                            let action = cx.update(|cx| match action {
                                 tray::Action::Open => activate_workspace(&store, cx),
                                 tray::Action::Quit => quit_from_tray(&store, cx),
                             });
-                            if let Err(error) = result {
+                            if let Err(error) = action.await {
                                 eprintln!("Scrapdeck: tray action failed: {error:#}");
                             }
                         }
@@ -144,63 +160,71 @@ fn run() -> Result<()> {
     }
 }
 
-fn open_requested_view(store: &store::Store, view: Signal, cx: &mut App) -> Result<()> {
+fn open_requested_view(store: &store::Store, view: Signal, cx: &mut App) -> Task<Result<()>> {
     #[cfg(target_os = "linux")]
     if view == Signal::Pick {
         let store = store.clone();
-        return ui::picker::toggle(
+        return Task::ready(ui::picker::toggle(
             Rc::new(move |action, cx| {
                 use ui::picker::ToCanvas;
-                let id = match action {
-                    ToCanvas::Add(id) => id,
-                    ToCanvas::AddAndOpen(id) => id,
-                    ToCanvas::Open => {
-                        if let Err(error) = activate_workspace(&store, cx) {
-                            eprintln!("Scrapdeck: {error:#}");
-                        }
-                        return Task::ready(Ok(String::new()));
-                    }
-                };
-                if matches!(action, ToCanvas::Add(_)) {
-                    // Add straight to the library, then refresh the canvas if it is open.
+                if let ToCanvas::Add(id) = action {
+                    cx.global_mut::<DesktopLifetime>().picker_saves += 1;
                     let store = store.clone();
                     let added = cx.background_spawn(async move { ui::add_to_canvas(&store, id) });
                     return cx.spawn(async move |cx| {
-                        let name = added.await?;
-                        cx.update(reload_workspace)?;
-                        Ok(name)
+                        let result = added.await;
+                        cx.update(|cx| {
+                            cx.global_mut::<DesktopLifetime>().picker_saves -= 1;
+                            match &result {
+                                Ok(_) => reload_workspace(cx)?,
+                                Err(error) if cx.windows().is_empty() => {
+                                    eprintln!("Scrapdeck: {error:#}")
+                                }
+                                Err(_) => {}
+                            }
+                            quit_if_idle(cx);
+                            result
+                        })
                     });
                 }
-                let added = activate_workspace(&store, cx).and_then(|()| {
-                    let (window, workspace) = workspace(cx).context("No workspace window")?;
-                    window.update(cx, |_, window, cx| {
-                        workspace.update(cx, |workspace, cx| {
-                            workspace.add_clipboard_entry(id, window, cx)
-                        })
-                    })
-                });
-                if let Err(error) = added {
-                    eprintln!("Scrapdeck: {error:#}");
-                }
-                Task::ready(Ok(String::new()))
+                let opening = activate_workspace(&store, cx);
+                cx.spawn(async move |cx| {
+                    opening.await?;
+                    if let ToCanvas::AddAndOpen(id) = action {
+                        cx.update(|cx| {
+                            let (window, workspace) =
+                                workspace(cx).context("No workspace window")?;
+                            window.update(cx, |_, window, cx| {
+                                workspace.update(cx, |workspace, cx| {
+                                    workspace.add_clipboard_entry(id, window, cx)
+                                })
+                            })
+                        })?;
+                    }
+                    Ok(String::new())
+                })
             }),
             cx,
-        );
+        ));
     }
-    activate_workspace(store, cx)?;
-    #[cfg(target_os = "linux")]
-    if view == Signal::History
-        && let Some((window, workspace)) = workspace(cx)
-    {
-        window.update(cx, |_, window, cx| {
-            workspace.update(cx, |workspace, cx| {
-                workspace.open_clipboard_history(window, cx)
-            })
-        })?;
-    }
-    #[cfg(not(target_os = "linux"))]
-    let _ = view;
-    Ok(())
+    let opening = activate_workspace(store, cx);
+    cx.spawn(async move |cx| {
+        opening.await?;
+        #[cfg(target_os = "linux")]
+        if view == Signal::History {
+            cx.update(|cx| {
+                let (window, workspace) = workspace(cx).context("No workspace window")?;
+                window.update(cx, |_, window, cx| {
+                    workspace.update(cx, |workspace, cx| {
+                        workspace.open_clipboard_history(window, cx)
+                    })
+                })
+            })?;
+        }
+        #[cfg(not(target_os = "linux"))]
+        let _ = view;
+        Ok(())
+    })
 }
 
 fn workspace(cx: &mut App) -> Option<(WindowHandle<gpui_component::Root>, Entity<ui::Workspace>)> {
@@ -227,10 +251,35 @@ fn reload_workspace(cx: &mut App) -> Result<()> {
 }
 
 #[cfg(any(unix, target_os = "windows"))]
-fn activate_workspace(store: &store::Store, cx: &mut App) -> Result<()> {
-    let Some((window, _)) = workspace(cx) else {
-        return open_workspace(store, cx);
-    };
+fn activate_workspace(store: &store::Store, cx: &mut App) -> Task<Result<()>> {
+    if let Some((window, _)) = workspace(cx) {
+        return Task::ready(focus_workspace(window, cx));
+    }
+    let store = store.clone();
+    let reader = store.clone();
+    let snapshot = cx.background_spawn(async move {
+        let (selected, _) = reader.capture_canvas()?;
+        let spaces = reader.load()?;
+        let active = spaces
+            .iter()
+            .position(|space| space.id == selected)
+            .unwrap_or(0);
+        let favorites = reader.favorites().unwrap_or_default();
+        anyhow::Ok((spaces, active, favorites))
+    });
+    cx.spawn(async move |cx| {
+        let (spaces, active, favorites) = snapshot.await?;
+        cx.update(|cx| {
+            if let Some((window, _)) = workspace(cx) {
+                focus_workspace(window, cx)
+            } else {
+                open_workspace(store, spaces, active, favorites, cx)
+            }
+        })
+    })
+}
+
+fn focus_workspace(window: WindowHandle<gpui_component::Root>, cx: &mut App) -> Result<()> {
     window.update(cx, |_, window, cx| {
         cx.activate(true);
         if !window.is_window_active()
@@ -242,25 +291,26 @@ fn activate_workspace(store: &store::Store, cx: &mut App) -> Result<()> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-fn quit_from_tray(store: &store::Store, cx: &mut App) -> Result<()> {
+fn quit_from_tray(store: &store::Store, cx: &mut App) -> Task<Result<()>> {
+    if cx.global::<DesktopLifetime>().picker_saves > 0 {
+        return Task::ready(Ok(()));
+    }
     if let Some((_, workspace)) = workspace(cx)
         && !workspace.update(cx, |workspace, cx| workspace.can_close(cx))
     {
         return activate_workspace(store, cx);
     }
     cx.quit();
-    Ok(())
+    Task::ready(Ok(()))
 }
 
-fn open_workspace(store: &store::Store, cx: &mut App) -> Result<()> {
-    let mut spaces = store.load()?;
-    if spaces.is_empty() {
-        spaces.push(store.create("Inbox".into())?);
-    }
-    let active = store
-        .active()?
-        .and_then(|id| spaces.iter().position(|space| space.id == id))
-        .unwrap_or(0);
+fn open_workspace(
+    store: store::Store,
+    spaces: Vec<store::Space>,
+    active: usize,
+    favorites: Vec<uuid::Uuid>,
+    cx: &mut App,
+) -> Result<()> {
     let options = WindowOptions {
         app_id: Some("scrapdeck".into()),
         titlebar: Some(TitlebarOptions {
@@ -280,9 +330,9 @@ fn open_workspace(store: &store::Store, cx: &mut App) -> Result<()> {
         },
         ..Default::default()
     };
-    let store = store.clone();
     cx.open_window(options, move |window, cx| {
-        let workspace = cx.new(|cx| ui::Workspace::new(store, spaces, active, window, cx));
+        let workspace =
+            cx.new(|cx| ui::Workspace::new(store, spaces, active, favorites, window, cx));
         let weak = workspace.downgrade();
         window.on_window_should_close(cx, move |_, cx| {
             weak.update(cx, |workspace, cx| workspace.can_close(cx))
@@ -321,8 +371,8 @@ fn listen(root: &std::path::Path) -> Result<(Socket, async_channel::Receiver<Sig
             let _ = connection.set_read_timeout(Some(Duration::from_millis(100)));
             let signal = Signal::from_byte(connection.read_exact(&mut byte).ok().map(|()| byte[0]));
             if matches!(
-                sender.try_send(signal),
-                Err(async_channel::TrySendError::Closed(_))
+                sender.send_blocking(signal),
+                Err(async_channel::SendError(_))
             ) {
                 break;
             }
@@ -394,24 +444,31 @@ mod tests {
             .run(move |cx| {
                 gpui_component::init(cx);
                 cx.spawn(async move |cx| {
-                    let result = cx.update(|cx| -> Result<()> {
-                        assert!(cx.windows().is_empty());
-                        activate_workspace(&store, cx)?;
-                        let first = cx.windows()[0];
-                        activate_workspace(&store, cx)?;
-                        assert_eq!(cx.windows(), [first]);
-                        first.update(cx, |_, window, _| window.remove_window())?;
-                        Ok(())
-                    });
-                    let result = result.and_then(|()| {
-                        cx.update(|cx| {
+                    let result = async {
+                        let (opening, repeat) = cx.update(|cx| {
                             assert!(cx.windows().is_empty());
-                            activate_workspace(&store, cx)?;
+                            (
+                                activate_workspace(&store, cx),
+                                activate_workspace(&store, cx),
+                            )
+                        });
+                        opening.await?;
+                        repeat.await?;
+                        let first = cx.update(|cx| {
                             assert_eq!(cx.windows().len(), 1);
-                            assert_eq!(store.load()?.len(), 1);
-                            Ok(())
-                        })
-                    });
+                            cx.windows()[0]
+                        });
+                        cx.update(|cx| activate_workspace(&store, cx)).await?;
+                        cx.update(|cx| {
+                            assert_eq!(cx.windows(), [first]);
+                            first.update(cx, |_, window, _| window.remove_window())
+                        })?;
+                        cx.update(|cx| activate_workspace(&store, cx)).await?;
+                        cx.update(|cx| assert_eq!(cx.windows().len(), 1));
+                        assert_eq!(store.load()?.len(), 1);
+                        anyhow::Ok(())
+                    }
+                    .await;
                     result_slot.replace(Some(result));
                     cx.update(|cx| cx.quit());
                 })

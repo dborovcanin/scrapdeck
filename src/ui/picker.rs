@@ -85,10 +85,12 @@ pub fn toggle(save: SaveEntry, cx: &mut App) -> anyhow::Result<()> {
     let output = Bounds::default();
     let build = move |window: &mut Window, cx: &mut App| cx.new(|cx| Picker::new(save, window, cx));
     // Compositors without layer shell, and X11, get a pop-up window instead.
-    if cx.compositor_name() != "Wayland"
-        || cx
-            .open_window(options(overlay, output), build.clone())
-            .is_err()
+    if cx.compositor_name() == "X11" {
+        // An override-redirect popup bypasses the window manager's keyboard focus.
+        cx.open_window(options(WindowKind::Floating, panel), build)?;
+    } else if cx
+        .open_window(options(overlay, output), build.clone())
+        .is_err()
     {
         cx.open_window(options(WindowKind::PopUp, panel), build)?;
     }
@@ -107,8 +109,11 @@ impl Picker {
         query.update(cx, |query, cx| query.focus(window, cx));
         // Focus moving to another window, by a key binding or a workspace switch, closes
         // the picker. Sway reports it as a brief loss of the overlay's keyboard focus.
-        cx.observe_window_activation(window, |_, window, _| {
-            if !window.is_window_active() {
+        let mut was_active = window.is_window_active();
+        cx.observe_window_activation(window, move |_, window, _| {
+            if window.is_window_active() {
+                was_active = true;
+            } else if was_active {
                 window.remove_window();
             }
         })
@@ -313,6 +318,9 @@ impl Picker {
     }
 
     fn save(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.changing {
+            return;
+        }
         let Some(id) = self.entries.get(self.selected).map(|entry| entry.id) else {
             return;
         };
@@ -320,6 +328,7 @@ impl Picker {
             self.open_canvas(ToCanvas::AddAndOpen(id), window, cx);
             return;
         }
+        self.changing = true;
         let task = (self.save)(ToCanvas::Add(id), cx);
         self.message = None;
         self.notice = Some("Adding…".into());
@@ -327,6 +336,7 @@ impl Picker {
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |this, cx| {
+                this.changing = false;
                 match result {
                     Ok(name) => this.notice = Some(format!("Added to {name}")),
                     Err(error) => {
@@ -341,12 +351,32 @@ impl Picker {
     }
 
     fn open_canvas(&mut self, action: ToCanvas, window: &mut Window, cx: &mut Context<Self>) {
+        if self.changing {
+            return;
+        }
+        self.changing = true;
         let save = self.save.clone();
         let picker = window.window_handle();
+        let entity = cx.weak_entity();
         // Open the canvas before closing the picker: the app quits once its last window closes.
         cx.defer(move |cx| {
-            save(action, cx).detach();
-            let _ = picker.update(cx, |_, window, _| window.remove_window());
+            let opening = save(action, cx);
+            cx.spawn(async move |cx| {
+                let result = opening.await;
+                cx.update(|cx| {
+                    let _ = picker.update(cx, |_, window, cx| match result {
+                        Ok(_) => window.remove_window(),
+                        Err(error) => {
+                            let _ = entity.update(cx, |this, cx| {
+                                this.changing = false;
+                                this.message = Some(format!("{error:#}"));
+                                cx.notify();
+                            });
+                        }
+                    });
+                });
+            })
+            .detach();
         });
     }
 

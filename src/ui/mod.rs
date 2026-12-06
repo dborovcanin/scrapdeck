@@ -372,6 +372,7 @@ impl Workspace {
         store: Store,
         spaces: Vec<Space>,
         active: usize,
+        favorites: Vec<Uuid>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -387,14 +388,21 @@ impl Workspace {
         let theme_picker = cx.new(|cx| SelectState::new(choices, selected, window, cx));
         cx.subscribe_in(&theme_picker, window, |this, _, event, window, cx| {
             if let SelectEvent::Confirm(Some(preference)) = event {
+                let preference = *preference;
                 preference.apply(window.appearance(), cx);
-                if let Err(error) = preference.save() {
-                    this.report(
-                        true,
-                        format!("Could not save theme preference: {error:#}"),
-                        cx,
-                    );
-                }
+                let saved = this.writer.submit(move |_| preference.save());
+                cx.spawn(async move |this, cx| {
+                    if let Ok(Err(error)) = saved.recv().await {
+                        let _ = this.update(cx, |this, cx| {
+                            this.report(
+                                true,
+                                format!("Could not save theme preference: {error:#}"),
+                                cx,
+                            );
+                        });
+                    }
+                })
+                .detach();
             }
         })
         .detach();
@@ -461,7 +469,7 @@ impl Workspace {
             reload_revision: 0,
             reloading: false,
             zoom_save: 0,
-            favorites: store.favorites().unwrap_or_default(),
+            favorites,
             store,
             spaces,
             active,
@@ -647,6 +655,7 @@ impl Workspace {
         }
         if self.pending.is_empty()
             && !self.clipboard_saving
+            && !self.writer.is_pending()
             && !self.saving_annotation
             && !self.changing_deletion
             && !self.creating
@@ -1484,13 +1493,19 @@ impl Workspace {
             }
             Content::Link { url } => cx.open_url(url),
             Content::File { key, .. } => {
-                if let Err(error) = self
-                    .store
-                    .path(key)
-                    .and_then(|path| Ok(open::that_detached(path)?))
-                {
-                    self.report(true, format!("{error:#}"), cx);
-                }
+                let store = self.store.clone();
+                let key = key.clone();
+                let task = cx.background_spawn(async move {
+                    anyhow::Ok(open::that_detached(store.path(&key)?)?)
+                });
+                cx.spawn(async move |this, cx| {
+                    if let Err(error) = task.await {
+                        let _ = this.update(cx, |this, cx| {
+                            this.report(true, format!("{error:#}"), cx);
+                        });
+                    }
+                })
+                .detach();
             }
         }
     }
@@ -3474,7 +3489,9 @@ mod tests {
                 bind_keys(cx);
                 let window = cx
                     .open_window(WindowOptions::default(), |window, cx| {
-                        cx.new(|cx| Workspace::new(store.clone(), vec![space], 0, window, cx))
+                        cx.new(|cx| {
+                            Workspace::new(store.clone(), vec![space], 0, Vec::new(), window, cx)
+                        })
                     })
                     .unwrap();
                 cx.spawn(async move |cx| {

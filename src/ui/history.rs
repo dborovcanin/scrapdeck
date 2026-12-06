@@ -370,21 +370,32 @@ impl Workspace {
 
     /// Starts the capture service in the background with this session's display.
     pub(super) fn start_capture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let result = start_capture_service();
-        match result {
-            Ok(()) => {
-                self.history.message = Some((false, "Recording started".into()));
-                let timer = cx.background_executor().timer(Duration::from_millis(400));
-                cx.spawn_in(window, async move |this, cx| {
-                    timer.await;
-                    let _ = this.update_in(cx, |this, window, cx| {
-                        this.load_history(None, Duration::ZERO, window, cx)
-                    });
-                })
-                .detach();
-            }
-            Err(error) => self.history.message = Some((true, format!("{error:#}"))),
+        if self.history.changing {
+            return;
         }
+        self.history.changing = true;
+        self.history.message = Some((false, "Starting clipboard recorder…".into()));
+        let started = cx.background_spawn(async { start_capture_service() });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = started.await;
+            if result.is_ok() {
+                cx.background_executor()
+                    .timer(Duration::from_millis(400))
+                    .await;
+            }
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.history.changing = false;
+                match result {
+                    Ok(()) => {
+                        this.history.message = None;
+                        this.load_history(None, Duration::ZERO, window, cx);
+                    }
+                    Err(error) => this.history.message = Some((true, format!("{error:#}"))),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
     }
 
