@@ -34,7 +34,40 @@ pub struct Neighbor {
     pub outgoing: bool,
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct Canvas {
+    pub id: Uuid,
+    pub name: String,
+    pub blocks: usize,
+    pub links: usize,
+}
+
 impl Store {
+    /// Every canvas with its live block and link counts, in sidebar order.
+    pub fn canvases(&self) -> Result<Vec<Canvas>> {
+        let db = self.reader.lock().unwrap();
+        let mut statement = db.prepare_cached(
+            "SELECT spaces.id, spaces.name,
+                (SELECT count(*) FROM cards WHERE space = spaces.id AND deleted_seq IS NULL),
+                (SELECT count(*) FROM block_links JOIN cards source ON source.id = block_links.source
+                 JOIN cards target ON target.id = block_links.target
+                 WHERE source.space = spaces.id AND source.deleted_seq IS NULL
+                   AND target.deleted_seq IS NULL)
+             FROM spaces ORDER BY spaces.rowid",
+        )?;
+        let mut rows = statement.query([])?;
+        let mut canvases = Vec::new();
+        while let Some(row) = rows.next()? {
+            canvases.push(Canvas {
+                id: Uuid::parse_str(row.get_ref(0)?.as_str()?)?,
+                name: row.get(1)?,
+                blocks: row.get::<_, i64>(2)? as usize,
+                links: row.get::<_, i64>(3)? as usize,
+            });
+        }
+        Ok(canvases)
+    }
+
     /// A live block by ID, with annotations and links to other live blocks.
     pub fn block(&self, id: Uuid) -> Result<Option<Block>> {
         let db = self.reader.lock().unwrap();
@@ -247,6 +280,11 @@ mod tests {
         store.delete_space(other.id)?;
         assert_eq!(ids("latency", None)?, [first.id]);
         assert!(store.block(added.id)?.is_none());
+        let canvases = store.canvases()?;
+        assert_eq!(
+            (canvases.len(), canvases[0].blocks, canvases[0].links),
+            (1, 2, 0)
+        );
         Ok(())
     }
 }

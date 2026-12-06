@@ -36,5 +36,5 @@ lto = "thin"
 strip = true
 
 [workspace]
-members = ["capture", "core"]
+members = ["capture", "core", "mcp"]
 resolver = "3"

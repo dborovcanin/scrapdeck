@@ -5689,6 +5689,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "scrapdeck-mcp"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "scrapdeck-capture",
+ "scrapdeck-core",
+ "serde_json",
+ "tempfile",
+ "uuid",
+]
+
+[[package]]
 name = "screencapturekit"
 version = "0.2.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"

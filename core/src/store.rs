@@ -351,16 +351,21 @@ impl Store {
         Ok(())
     }
 
-    /// Adds a text or link block below the existing blocks, for agents and scripts.
-    pub fn add_text(&self, space: Uuid, text: String, annotation: Option<String>) -> Result<Card> {
-        anyhow::ensure!(!text.trim().is_empty(), "Enter some text.");
-        anyhow::ensure!(text.len() <= 1024 * 1024, "Text is larger than 1 MiB.");
-        let (x, y) = self.reader.lock().unwrap().query_row(
+    /// A free spot below the canvas's lowest block, for blocks added outside the canvas view.
+    pub fn append_position(&self, space: Uuid) -> Result<(f32, f32)> {
+        Ok(self.reader.lock().unwrap().query_row(
             "SELECT coalesce(min(x), ?2), coalesce(max(y) + ?3, ?2) FROM cards
              WHERE space = ?1 AND deleted_seq IS NULL",
             params![space.to_string(), BLOCK_GAP, BLOCK_HEIGHT + BLOCK_GAP],
             |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
+        )?)
+    }
+
+    /// Adds a text or link block below the existing blocks, for agents and scripts.
+    pub fn add_text(&self, space: Uuid, text: String, annotation: Option<String>) -> Result<Card> {
+        anyhow::ensure!(!text.trim().is_empty(), "Enter some text.");
+        anyhow::ensure!(text.len() <= 1024 * 1024, "Text is larger than 1 MiB.");
+        let (x, y) = self.append_position(space)?;
         let mut card = Card {
             id: Uuid::new_v4(),
             captured_at: Utc::now(),

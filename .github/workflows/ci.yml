@@ -38,6 +38,7 @@ jobs:
           stage="$RUNNER_TEMP/scrapdeck-stage"
           "$stage/usr/bin/scrapdeck" --help
           "$stage/usr/bin/scrapdeck-capture" --help
+          "$stage/usr/bin/scrapdeck-mcp" --help
           tar -C "$stage" -czf "$RUNNER_TEMP/scrapdeck-linux-x86_64.tar.gz" usr
 
       - name: Upload the Linux build
