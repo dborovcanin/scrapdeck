@@ -18,7 +18,15 @@ pub struct Space {
     pub id: Uuid,
     pub name: String,
     pub cards: Vec<Card>,
+    pub links: Vec<BlockLink>,
     pub last_deleted: Option<Uuid>,
+}
+
+#[derive(Clone)]
+pub struct BlockLink {
+    pub source: Uuid,
+    pub target: Uuid,
+    pub label: String,
 }
 
 #[derive(Clone)]
@@ -141,7 +149,7 @@ impl Store {
                 PRAGMA user_version = 1;
                 COMMIT;",
             )?,
-            1..=3 => {}
+            1..=4 => {}
             _ => bail!("This library was created by a newer Scrapdeck version."),
         }
         if version < 2 {
@@ -166,6 +174,21 @@ impl Store {
                 CREATE INDEX deleted_cards_by_space ON cards(space, deleted_seq DESC)
                     WHERE deleted_seq IS NOT NULL;
                 PRAGMA user_version = 3;
+                COMMIT;",
+            )?;
+        }
+        if version < 4 {
+            db.execute_batch(
+                "BEGIN IMMEDIATE;
+                CREATE TABLE block_links (
+                    source TEXT NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
+                    target TEXT NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
+                    label TEXT NOT NULL,
+                    PRIMARY KEY (source, target),
+                    CHECK (source <> target)
+                );
+                CREATE INDEX block_links_by_target ON block_links(target);
+                PRAGMA user_version = 4;
                 COMMIT;",
             )?;
         }
@@ -260,6 +283,7 @@ impl Store {
                 id: Uuid::parse_str(&id)?,
                 name,
                 cards,
+                links: read_links(&db, &id)?,
                 last_deleted: latest_deleted(&db, &id)?,
             });
         }
@@ -276,6 +300,7 @@ impl Store {
             id,
             name,
             cards: Vec::new(),
+            links: Vec::new(),
             last_deleted: None,
         })
     }
@@ -451,6 +476,34 @@ impl Store {
         Ok((restored, next))
     }
 
+    pub fn save_link(&self, space: Uuid, link: &BlockLink) -> Result<()> {
+        anyhow::ensure!(link.source != link.target, "Choose two different blocks.");
+        let changed = self.db.lock().unwrap().execute(
+            "INSERT INTO block_links (source, target, label)
+             SELECT src.id, dst.id, ?4 FROM cards src, cards dst
+             WHERE src.id = ?1 AND dst.id = ?2 AND src.space = ?3 AND dst.space = ?3
+               AND src.deleted_seq IS NULL AND dst.deleted_seq IS NULL
+             ON CONFLICT (source, target) DO UPDATE SET label = excluded.label",
+            params![
+                link.source.to_string(),
+                link.target.to_string(),
+                space.to_string(),
+                link.label
+            ],
+        )?;
+        anyhow::ensure!(changed == 1, "Both blocks must be on this canvas.");
+        Ok(())
+    }
+
+    pub fn remove_link(&self, space: Uuid, source: Uuid, target: Uuid) -> Result<()> {
+        self.db.lock().unwrap().execute(
+            "DELETE FROM block_links WHERE source = ?1 AND target = ?2
+             AND EXISTS (SELECT 1 FROM cards WHERE id = ?1 AND space = ?3)",
+            params![source.to_string(), target.to_string(), space.to_string()],
+        )?;
+        Ok(())
+    }
+
     pub fn timeline(&self, space: Uuid) -> Result<Vec<Event>> {
         let db = self.db.lock().unwrap();
         let mut statement = db.prepare(
@@ -571,6 +624,24 @@ fn read_card(row: &rusqlite::Row<'_>, annotations: Vec<Annotation>) -> Result<Ca
     })
 }
 
+fn read_links(db: &Connection, space: &str) -> Result<Vec<BlockLink>> {
+    let mut query = db.prepare_cached(
+        "SELECT links.source, links.target, links.label FROM block_links links
+         JOIN cards ON cards.id = links.source WHERE cards.space = ?1
+         ORDER BY links.rowid",
+    )?;
+    let mut rows = query.query([space])?;
+    let mut links = Vec::new();
+    while let Some(row) = rows.next()? {
+        links.push(BlockLink {
+            source: Uuid::parse_str(row.get_ref(0)?.as_str()?)?,
+            target: Uuid::parse_str(row.get_ref(1)?.as_str()?)?,
+            label: row.get(2)?,
+        });
+    }
+    Ok(links)
+}
+
 fn latest_deleted(db: &Connection, space: &str) -> Result<Option<Uuid>> {
     let id: Option<String> = db
         .query_row(
@@ -595,6 +666,51 @@ fn event(db: &Connection, space: Uuid, id: Uuid, time: Timestamp, description: &
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn link_labels_survive_reopen_and_endpoints_must_share_a_canvas() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let store = Store::open(temp.path().into())?;
+        let space = store.create("Canvas".into())?;
+        let other = store.create("Other".into())?;
+        let card = Card {
+            id: Uuid::new_v4(),
+            captured_at: Utc::now(),
+            content: Content::text("Capture".into()),
+            x: 0.,
+            y: 0.,
+            annotations: Vec::new(),
+        };
+        let target = Card {
+            id: Uuid::new_v4(),
+            ..card.clone()
+        };
+        let foreign = Card {
+            id: Uuid::new_v4(),
+            ..card.clone()
+        };
+        store.save(space.id, &card)?;
+        store.save(space.id, &target)?;
+        store.save(other.id, &foreign)?;
+        let mut link = BlockLink {
+            source: card.id,
+            target: foreign.id,
+            label: "Supports".into(),
+        };
+        assert!(store.save_link(space.id, &link).is_err());
+        link.target = target.id;
+        store.save_link(space.id, &link)?;
+        link.label = "Contradicts".into();
+        store.save_link(space.id, &link)?;
+        store.delete_card(space.id, target.id)?;
+        drop(store);
+        let store = Store::open(temp.path().into())?;
+        assert_eq!(store.load()?[0].links[0].label, "Contradicts");
+        store.restore_card(space.id, target.id)?;
+        store.remove_link(space.id, card.id, target.id)?;
+        assert!(store.load()?[0].links.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn deleting_active_space_keeps_other_spaces_and_reassigns_active() -> Result<()> {
@@ -675,7 +791,8 @@ mod tests {
         {
             let db = store.db.lock().unwrap();
             db.execute_batch(
-                "DROP TABLE annotations;
+                "DROP TABLE block_links;
+                DROP TABLE annotations;
                 DROP INDEX deleted_cards_by_space;
                 ALTER TABLE cards DROP COLUMN deleted_seq;
                 PRAGMA user_version = 1;",
