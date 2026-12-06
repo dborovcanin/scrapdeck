@@ -78,13 +78,6 @@ impl Picker {
         })
         .detach();
         query.update(cx, |query, cx| query.focus(window, cx));
-        // Like Rofi, clicking elsewhere dismisses the picker.
-        cx.observe_window_activation(window, |_, window, _| {
-            if !window.is_window_active() {
-                window.remove_window();
-            }
-        })
-        .detach();
         let mut picker = Self {
             query,
             entries: Vec::new(),

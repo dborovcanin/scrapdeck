@@ -76,7 +76,7 @@ The service stores text, links, file paths, and the original bytes of PNG clipbo
 
 ### Clipboard picker
 
-`scrapdeck --pick` opens a keyboard-first picker over clipboard history, drawn above other windows like Rofi. Type to search; every word must appear, in any order. The selected item's full text or image shows beside the list. **Enter** copies, **Ctrl+S** adds the item to the open canvas, **Ctrl+Backspace** deletes it, **Alt+1** to **Alt+9** copy a numbered row, and **Esc** or clicking elsewhere closes it. Running the command again closes an open picker.
+`scrapdeck --pick` opens a keyboard-first picker over clipboard history, drawn above other windows like Rofi. Type to search; every word must appear, in any order. The selected item's full text or image shows beside the list. **Enter** copies, **Ctrl+S** adds the item to the open canvas, **Ctrl+Backspace** deletes it, **Alt+1** to **Alt+9** copy a numbered row, and **Esc** closes it. It stays open when another window takes focus. Running the command again closes an open picker.
 
 When Scrapdeck is already running, for example as `scrapdeck.service`, the picker opens at once. Otherwise it starts on its own and exits when closed. Bind it in Sway:
 
