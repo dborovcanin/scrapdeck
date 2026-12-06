@@ -1,9 +1,11 @@
 //! Clipboard picker: a keyboard-first overlay over clipboard history, opened by `scrapdeck --pick`.
 //! It draws as a Wayland layer-shell overlay with an exclusive keyboard grab, like Rofi.
+//! The overlay covers the whole output with a clear backdrop, so the pointer never reaches
+//! another window. A click on the backdrop closes the picker.
 
 use super::{IconName, icon_button};
 use crate::config;
-use gpui::layer_shell::{KeyboardInteractivity, LayerShellOptions};
+use gpui::layer_shell::{Anchor, KeyboardInteractivity, LayerShellOptions};
 use gpui::prelude::*;
 use gpui::*;
 use gpui_component::{
@@ -27,10 +29,6 @@ pub enum ToCanvas {
 /// Carries out a [`ToCanvas`] request. For [`ToCanvas::Add`] the task resolves to the
 /// canvas's name.
 pub type SaveEntry = Rc<dyn Fn(ToCanvas, &mut App) -> Task<anyhow::Result<String>>>;
-
-/// How long focus may be gone before the picker closes. Sway briefly takes focus from an
-/// overlay when the pointer crosses another window, then hands it back.
-const FOCUS_GRACE: Duration = Duration::from_millis(200);
 
 enum Preview {
     Text(SharedString),
@@ -62,8 +60,8 @@ pub fn toggle(save: SaveEntry, cx: &mut App) -> anyhow::Result<()> {
         return window.update(cx, |_, window, _| window.remove_window());
     }
     let picker = &config::current(cx).picker;
-    let bounds = Bounds::centered(None, size(px(picker.width), px(picker.height)), cx);
-    let options = |kind| WindowOptions {
+    let panel = Bounds::centered(None, size(px(picker.width), px(picker.height)), cx);
+    let options = |kind, bounds| WindowOptions {
         app_id: Some("scrapdeck-picker".into()),
         titlebar: None,
         kind,
@@ -73,15 +71,22 @@ pub fn toggle(save: SaveEntry, cx: &mut App) -> anyhow::Result<()> {
         is_resizable: false,
         ..Default::default()
     };
+    // Anchored to every edge with no size, the overlay fills the output, bars included.
     let overlay = WindowKind::LayerShell(LayerShellOptions {
         namespace: "scrapdeck-picker".into(),
+        anchor: Anchor::TOP | Anchor::BOTTOM | Anchor::LEFT | Anchor::RIGHT,
+        exclusive_zone: Some(px(-1.)),
         keyboard_interactivity: KeyboardInteractivity::Exclusive,
         ..Default::default()
     });
+    let output = Bounds::default();
     let build = move |window: &mut Window, cx: &mut App| cx.new(|cx| Picker::new(save, window, cx));
     // Compositors without layer shell, and X11, get a pop-up window instead.
-    if cx.open_window(options(overlay), build.clone()).is_err() {
-        cx.open_window(options(WindowKind::PopUp), build)?;
+    if cx
+        .open_window(options(overlay, output), build.clone())
+        .is_err()
+    {
+        cx.open_window(options(WindowKind::PopUp, panel), build)?;
     }
     Ok(())
 }
@@ -96,20 +101,12 @@ impl Picker {
         })
         .detach();
         query.update(cx, |query, cx| query.focus(window, cx));
-        // Like Rofi, the picker closes when another window takes the keyboard.
-        cx.observe_window_activation(window, |_, window, cx| {
-            if window.is_window_active() {
-                return;
+        // Focus moving to another window, by a key binding or a workspace switch, closes
+        // the picker. Sway reports it as a brief loss of the overlay's keyboard focus.
+        cx.observe_window_activation(window, |_, window, _| {
+            if !window.is_window_active() {
+                window.remove_window();
             }
-            cx.spawn_in(window, async move |_, cx| {
-                cx.background_executor().timer(FOCUS_GRACE).await;
-                let _ = cx.update(|window, _| {
-                    if !window.is_window_active() {
-                        window.remove_window();
-                    }
-                });
-            })
-            .detach();
         })
         .detach();
         let mut picker = Self {
@@ -406,7 +403,11 @@ impl Render for Picker {
                 .child(div().ml_0p5().child(label))
         };
         let panel = div()
-            .size_full()
+            .w(px(config.picker.width))
+            .h(px(config.picker.height))
+            .max_w_full()
+            .max_h_full()
+            .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
             .flex()
             .flex_col()
             .gap_2()
@@ -502,6 +503,10 @@ impl Render for Picker {
             .id("picker")
             .key_context("ScrapdeckPicker")
             .size_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_any_mouse_down(|_, window, _| window.remove_window())
             .capture_key_down(cx.listener(Self::on_key))
             .child(if animation.enabled {
                 panel
