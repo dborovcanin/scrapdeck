@@ -2,17 +2,15 @@ use crate::picture;
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
 use scrapdeck_capture::{
-    Command, Entry, Kind, MAX_TEXT_BYTES, PAGE_SIZE, Reply, Request, VERSION, file_paths,
+    Command, Entry, Kind, Limits, MAX_TEXT_BYTES, PAGE_SIZE, Reply, Request, VERSION, WhenFull,
+    file_paths,
 };
 use std::{
     hash::{DefaultHasher, Hash, Hasher},
     time::{Duration, Instant},
 };
 
-const MAX_ENTRIES: i64 = 1000;
-const MAX_HISTORY_BYTES: i64 = 32 * 1024 * 1024;
 const PREVIEW_CHARS: usize = 180;
-const MAX_IMAGE_HISTORY_BYTES: i64 = 128 * 1024 * 1024;
 
 pub(crate) struct History {
     db: Connection,
@@ -21,6 +19,9 @@ pub(crate) struct History {
     /// Counts added and removed entries since the service started.
     changes: u64,
     restored: Option<(Instant, u64)>,
+    pub(crate) limits: Limits,
+    /// Set once the user was told history is full, until a copy fits again.
+    full_notified: bool,
 }
 
 impl History {
@@ -57,6 +58,8 @@ impl History {
             generation: generation as u64,
             changes: 0,
             restored: None,
+            limits: Limits::default(),
+            full_notified: false,
         })
     }
 
@@ -184,6 +187,9 @@ impl History {
             .map_err(|_| anyhow::anyhow!("Unsupported or corrupt clipboard PNG"))?;
         let label = format!("Image · {} × {}", image.width, image.height);
         let total = (bytes.len() + image.thumbnail.len()) as i64;
+        if !self.room_for(true, total)? {
+            return Ok(());
+        }
         let transaction = self.db.transaction()?;
         let id = transaction.query_row(
             "INSERT INTO history(text, folded, bytes, kind) VALUES (?1, ?2, ?3, 3) RETURNING id",
@@ -194,13 +200,44 @@ impl History {
             "INSERT INTO images(id, png, thumbnail) VALUES (?1, ?2, ?3)",
             params![id, bytes, image.thumbnail],
         )?;
-        Self::prune(&transaction)?;
+        Self::prune(&transaction, self.limits)?;
         transaction.commit()?;
         self.changes += 1;
         Ok(())
     }
 
-    fn prune(db: &Connection) -> Result<()> {
+    /// Whether a new entry fits. With `when_full = "notify"` a full history keeps what it has,
+    /// and the user hears about it once.
+    fn room_for(&mut self, image: bool, bytes: i64) -> Result<bool> {
+        if self.limits.when_full == WhenFull::DropOldest {
+            return Ok(true);
+        }
+        let (count, text, images): (i64, i64, i64) = self.db.query_row(
+            "SELECT count(*), coalesce(sum(CASE WHEN kind <> 3 THEN bytes END), 0),
+                coalesce(sum(CASE WHEN kind = 3 THEN bytes END), 0) FROM history",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        let fits = count < self.limits.entries()
+            && if image {
+                images.saturating_add(bytes) <= self.limits.image_bytes()
+            } else {
+                text.saturating_add(bytes) <= self.limits.text_bytes()
+            };
+        if fits {
+            self.full_notified = false;
+        } else if !self.full_notified {
+            self.full_notified = true;
+            notify_full();
+        }
+        Ok(fits)
+    }
+
+    /// Removes the oldest entries past the limits, unless the user chose to be told instead.
+    fn prune(db: &Connection, limits: Limits) -> Result<()> {
+        if limits.when_full == WhenFull::Notify {
+            return Ok(());
+        }
         db.execute(
             "DELETE FROM history WHERE id IN (
                 SELECT id FROM (
@@ -212,7 +249,7 @@ impl History {
                     OR (kind <> 3 AND text_bytes > ?2)
                     OR (kind = 3 AND image_bytes > ?3)
             )",
-            params![MAX_ENTRIES, MAX_HISTORY_BYTES, MAX_IMAGE_HISTORY_BYTES],
+            params![limits.entries(), limits.text_bytes(), limits.image_bytes()],
         )?;
         Ok(())
     }
@@ -227,8 +264,8 @@ impl History {
         {
             return Ok(());
         }
-        let transaction = self.db.transaction()?;
-        let latest: Option<String> = transaction
+        let latest: Option<String> = self
+            .db
             .query_row(
                 "SELECT text FROM history WHERE id = (SELECT max(id) FROM history) AND kind <> 3",
                 [],
@@ -263,14 +300,19 @@ impl History {
             } else {
                 0
             };
+            let bytes = (text.len() + folded.len()) as i64;
+            if !self.room_for(false, bytes)? {
+                return Ok(());
+            }
+            let transaction = self.db.transaction()?;
             transaction.execute(
                 "INSERT INTO history(text, folded, bytes, kind, file_label) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![text, folded, (text.len() + folded.len()) as i64, kind, file_label],
+                params![text, folded, bytes, kind, file_label],
             )?;
-            Self::prune(&transaction)?;
+            Self::prune(&transaction, self.limits)?;
+            transaction.commit()?;
             self.changes += 1;
         }
-        transaction.commit()?;
         Ok(())
     }
 
@@ -319,6 +361,24 @@ fn fingerprint(bytes: &[u8]) -> u64 {
     let mut hasher = DefaultHasher::new();
     bytes.hash(&mut hasher);
     hasher.finish()
+}
+
+/// Tells the user new copies are not being saved.
+fn notify_full() {
+    if cfg!(test) {
+        return;
+    }
+    let child = std::process::Command::new("notify-send")
+        .args([
+            "--app-name=Scrapdeck",
+            "Clipboard history is full",
+            "New copies are not saved. Delete items in Clipboard history, or raise the \
+             [clipboard] limits in config.toml.",
+        ])
+        .spawn();
+    if let Ok(mut child) = child {
+        std::thread::spawn(move || child.wait());
+    }
 }
 
 #[cfg(test)]
@@ -429,6 +489,7 @@ mod tests {
     fn retains_newest_entries_within_byte_budget_and_persists_pause() -> Result<()> {
         let location = tempfile::NamedTempFile::new()?;
         let mut history = History::open(Connection::open(location.path())?)?;
+        history.limits.max_text_mb = 32;
         for index in 0..18 {
             let text = format!("{index:02}") + &"x".repeat(MAX_TEXT_BYTES - 2);
             history.ingest(history.generation, &text)?;
@@ -436,7 +497,7 @@ mod tests {
         let count: i64 = history
             .db
             .query_row("SELECT count(*) FROM history", [], |row| row.get(0))?;
-        assert_eq!(count, MAX_HISTORY_BYTES / (2 * MAX_TEXT_BYTES as i64));
+        assert_eq!(count, 16);
         assert!(history.fetch(2).is_err());
         assert!(history.fetch(18).is_ok());
         history.handle(Request {
@@ -448,6 +509,32 @@ mod tests {
         reopened.ingest(reopened.generation, "recording is disabled")?;
         assert!(!reopened.recording);
         assert!(reopened.fetch(19).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn full_history_drops_the_oldest_or_keeps_everything_when_told_to_notify() -> Result<()> {
+        let mut history = History::open(Connection::open_in_memory()?)?;
+        history.limits.max_entries = 2;
+        for text in ["one", "two", "three"] {
+            history.ingest(history.generation, text)?;
+        }
+        assert!(history.fetch(1).is_err());
+        assert_eq!(history.fetch(3)?, "three");
+        history.limits.when_full = WhenFull::Notify;
+        history.ingest(history.generation, "four")?;
+        assert!(history.fetch(4).is_err());
+        assert_eq!(
+            (history.fetch(2)?, history.full_notified),
+            ("two".into(), true)
+        );
+        history.limits.max_entries = 3;
+        history.ingest(history.generation, "five")?;
+        // The skipped copy used no ID.
+        assert_eq!(
+            (history.fetch(4)?, history.full_notified),
+            ("five".into(), false)
+        );
         Ok(())
     }
 }

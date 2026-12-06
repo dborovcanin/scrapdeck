@@ -5,9 +5,10 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use rusqlite::Connection;
 use scrapdeck_capture::{
-    Command, Reply, Request, VERSION, file_paths, read_frame, read_payload, socket_directory,
-    write_frame,
+    Command, Limits, Reply, Request, VERSION, file_paths, read_frame, read_payload,
+    socket_directory, write_frame,
 };
+use serde::Deserialize;
 use std::{
     fs::{self, OpenOptions},
     io::{BufReader, Write},
@@ -15,7 +16,8 @@ use std::{
         fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
         net::{UnixListener, UnixStream},
     },
-    path::PathBuf,
+    path::{Path, PathBuf},
+    time::SystemTime,
 };
 
 fn data_directory() -> Result<PathBuf> {
@@ -66,9 +68,16 @@ pub(crate) fn serve() -> Result<()> {
     let listener = UnixListener::bind(&path)?;
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
 
+    let mut settings = Settings {
+        path: directories::ProjectDirs::from("", "", "scrapdeck")
+            .map(|dirs| dirs.config_dir().join("config.toml")),
+        modified: None,
+    };
+    settings.refresh(&mut history);
     backend.watch()?;
     for connection in listener.incoming() {
         let mut stream = connection?;
+        settings.refresh(&mut history);
         stream.set_read_timeout(Some(TIMEOUT))?;
         stream.set_write_timeout(Some(TIMEOUT))?;
         let (reply, bytes) = match serve_connection(&mut stream, &mut history, backend) {
@@ -85,6 +94,43 @@ pub(crate) fn serve() -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Scrapdeck's `config.toml`, whose `[clipboard]` table sets the history limits.
+struct Settings {
+    path: Option<PathBuf>,
+    /// When the file was last read; `None` before the first read.
+    modified: Option<Option<SystemTime>>,
+}
+
+impl Settings {
+    /// Reads the limits again when the file changed. A file that does not parse keeps the
+    /// limits already in use.
+    fn refresh(&mut self, history: &mut History) {
+        let Some(path) = &self.path else { return };
+        let modified = fs::metadata(path).and_then(|info| info.modified()).ok();
+        if self.modified == Some(modified) {
+            return;
+        }
+        self.modified = Some(modified);
+        match read_limits(path) {
+            Ok(limits) => history.limits = limits,
+            Err(error) => eprintln!("scrapdeck-capture: {}: {error:#}", path.display()),
+        }
+    }
+}
+
+fn read_limits(path: &Path) -> Result<Limits> {
+    #[derive(Deserialize)]
+    struct File {
+        #[serde(default)]
+        clipboard: Limits,
+    }
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(toml::from_str::<File>(&text)?.clipboard),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Limits::default()),
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn serve_connection(

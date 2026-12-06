@@ -222,9 +222,17 @@ width = 900
 height = 540
 border_width = 2
 border = "#88c0d0"       # defaults to the accent colour
+
+[clipboard]              # read by scrapdeck-capture
+max_entries = 10000
+max_text_mb = 128        # text, links, and file lists together
+max_image_mb = 512
+when_full = "drop-oldest" # or "notify"
 ```
 
 An invalid file is reported in the status bar and the previous settings stay in use.
+
+When clipboard history reaches a limit, `"drop-oldest"` removes the oldest entries to make room for each new copy. `"notify"` keeps everything, skips new copies, and shows a desktop notification until you delete items or raise a limit. The clipboard service reads changes to `[clipboard]` on the next copy.
 
 ## Local data
 

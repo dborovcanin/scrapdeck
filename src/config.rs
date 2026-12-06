@@ -17,7 +17,14 @@
 //! [picker]
 //! width = 900
 //! border_width = 2
+//! [clipboard]
+//! max_entries = 10000
+//! max_text_mb = 128
+//! max_image_mb = 512
+//! when_full = "drop-oldest" # or "notify"
 //! ```
+//!
+//! `[clipboard]` is read by the clipboard service, `scrapdeck-capture`.
 
 use anyhow::{Context, Result};
 use gpui::{App, Global, Hsla, Rgba, px};
@@ -32,6 +39,7 @@ pub struct Config {
     pub window: WindowConfig,
     pub animation: Animation,
     pub picker: Picker,
+    pub clipboard: scrapdeck_capture::Limits,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
@@ -267,9 +275,16 @@ mod tests {
             radius = 4
             [picker]
             width = 700
+            [clipboard]
+            when_full = "notify"
             "##,
         )?;
         assert_eq!(config.picker.width, 700.);
+        assert_eq!(
+            config.clipboard.when_full,
+            scrapdeck_capture::WhenFull::Notify
+        );
+        assert_eq!(config.clipboard.max_entries, 10_000);
         assert_eq!(config.picker.height, Picker::default().height);
         assert!(config.animation.enabled);
         let mut theme = Theme::default();

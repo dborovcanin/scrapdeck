@@ -1,3 +1,6 @@
+mod limits;
+pub use limits::{Limits, WhenFull};
+
 mod paths;
 pub use paths::file_paths;
 
