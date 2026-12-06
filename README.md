@@ -74,6 +74,16 @@ To put clipboard items on a canvas, choose **Clipboard** in the canvas toolbar. 
 
 The service stores text, links, file paths, and the original bytes of PNG clipboard images. It caps individual text items at 1 MiB and PNGs at 16 MiB and 16 megapixels. Up to 1,000 entries share a 32 MiB text and search-index budget and a 128 MiB budget for images and thumbnails. The service skips clipboard offers carrying a supported sensitive hint. Unmarked clipboard content may be saved. **Pause** persists across restarts. **Clear** deletes saved history. The history database lives in `$XDG_DATA_HOME/scrapdeck-capture` (default `~/.local/share/scrapdeck-capture`). Raw history is outside the canvas chat context.
 
+### Clipboard picker
+
+`scrapdeck --pick` opens a keyboard-first picker over clipboard history, drawn above other windows like Rofi. Type to search; every word must appear, in any order. The selected item's full text or image shows beside the list. **Enter** copies, **Ctrl+S** adds the item to the open canvas, **Ctrl+Backspace** deletes it, **Alt+1** to **Alt+9** copy a numbered row, and **Esc** or clicking elsewhere closes it. Running the command again closes an open picker.
+
+When Scrapdeck is already running, for example as `scrapdeck.service`, the picker opens at once. Otherwise it starts on its own and exits when closed. Bind it in Sway:
+
+```
+bindsym $mod+v exec scrapdeck --pick
+```
+
 ### CLI and Rofi
 
 ```sh
@@ -174,6 +184,43 @@ systemctl --user start scrapdeck.service
 ```
 
 To start it with Sway, add `exec systemctl --user import-environment WAYLAND_DISPLAY SWAYSOCK && systemctl --user start scrapdeck.service` to your Sway config. Stop it with `systemctl --user stop scrapdeck.service`. The default user install puts the unit under `~/.local/share/systemd/user`. A custom `DATADIR` must be on the user manager's unit search path for it to find the unit.
+
+## Appearance
+
+Choose Light, Dark, or System with **Theme** in the sidebar. To match a desktop theme, create `config.toml` in the Scrapdeck config directory, `~/.config/scrapdeck/config.toml` on Linux. Every key is optional. Colours in `[colors]` apply to both modes, and `[colors.dark]` or `[colors.light]` override them for one mode. Scrapdeck reads the file again whenever its window is activated, so a theme script can rewrite it while the app runs.
+
+```toml
+[colors]                 # "#rrggbb" or "#rrggbbaa"
+accent = "#88c0d0"       # buttons, selection, focus
+[colors.dark]
+background = "#2e3440"
+foreground = "#e5e9f0"
+muted = "#a3acbd"        # secondary text
+surface = "#3b4252"      # blocks, buttons, rows
+sidebar = "#272c36"
+border = "#4c566a"
+danger = "#bf616a"
+accent_foreground = "#2e3440"
+
+[window]
+opacity = 0.95           # below 1 shows what is behind the window
+radius = 8
+font = "Inter"
+font_size = 14
+mono_font = "JetBrains Mono"
+
+[animation]
+enabled = true
+duration_ms = 140
+
+[picker]
+width = 900
+height = 540
+border_width = 2
+border = "#88c0d0"       # defaults to the accent colour
+```
+
+An invalid file is reported in the status bar and the previous settings stay in use.
 
 ## Local data
 
