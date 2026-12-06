@@ -3,6 +3,6 @@ Type=Application
 Name=Scrapdeck
 Comment=Local desktop scratchpad for notes, links, and files
 Exec=scrapdeck
-Icon=accessories-text-editor
+Icon=scrapdeck
 Terminal=false
 Categories=Utility;
