@@ -1,0 +1,12 @@
+[Unit]
+Description=Scrapdeck desktop service
+PartOf=graphical-session.target
+After=graphical-session-pre.target
+
+[Install]
+WantedBy=graphical-session.target
+
+[Service]
+Type=exec
+Restart=on-failure
+RestartSec=2s

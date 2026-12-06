@@ -1,0 +1,32 @@
+CARGO ?= cargo
+CARGO_TARGET_DIR ?= target
+PREFIX ?= $(HOME)/.local
+BINDIR ?= $(PREFIX)/bin
+DATADIR ?= $(PREFIX)/share
+
+export SCRAPDECK_INSTALL_BIN_DIR := $(BINDIR)
+export SCRAPDECK_INSTALL_DATA_DIR := $(DATADIR)
+export SCRAPDECK_INSTALL_ROOT := $(DESTDIR)
+
+.PHONY: build install
+
+build:
+	$(CARGO) build --release --locked --target-dir "$(CARGO_TARGET_DIR)" --bin scrapdeck
+
+# Pass the executable path as an argument so launchers can expand literal percent signs.
+install: build scrapdeck.desktop scrapdeck.service.in
+	@set -eu; \
+	executable="$$SCRAPDECK_INSTALL_BIN_DIR/scrapdeck"; \
+	case "$$executable" in /*) ;; *) printf '%s\n' 'BINDIR must be absolute' >&2; exit 1;; esac; \
+	entry=$$(mktemp); \
+	trap 'rm -f "$$entry"' EXIT HUP INT TERM; \
+	sed '/^Exec=/d' scrapdeck.desktop > "$$entry"; \
+	escaped=$$(printf '%s' "$$executable" | sed 's/\\/\\\\\\\\/g; s/["`$$]/\\\\&/g; s/%/%%/g'); \
+	launcher='Exec=/bin/sh -c "exec \\"\\$$1\\"" scrapdeck'; \
+	printf '%s "%s"\n' "$$launcher" "$$escaped" >> "$$entry"; \
+	install -Dm755 "$(CARGO_TARGET_DIR)/release/scrapdeck" "$$SCRAPDECK_INSTALL_ROOT$$executable"; \
+	install -Dm644 "$$entry" "$$SCRAPDECK_INSTALL_ROOT$$SCRAPDECK_INSTALL_DATA_DIR/applications/scrapdeck.desktop"; \
+	service_executable=$$(printf '%s' "$$executable" | sed 's/[\\"]/\\&/g; s/%/%%/g'); \
+	cat scrapdeck.service.in > "$$entry"; \
+	printf 'ExecStart=:"%s" --service\n' "$$service_executable" >> "$$entry"; \
+	install -Dm644 "$$entry" "$$SCRAPDECK_INSTALL_ROOT$$SCRAPDECK_INSTALL_DATA_DIR/systemd/user/scrapdeck.service"

@@ -13,6 +13,24 @@ fn main() {
 }
 
 fn run() -> Result<()> {
+    let mut args = std::env::args_os().skip(1);
+    let service = match args.next() {
+        None => false,
+        Some(arg) if arg == "--service" && args.next().is_none() => {
+            anyhow::ensure!(
+                cfg!(target_os = "linux"),
+                "Desktop service mode requires Linux"
+            );
+            true
+        }
+        Some(arg) if (arg == "-h" || arg == "--help") && args.next().is_none() => {
+            println!(
+                "Usage: scrapdeck [--service]\n\n  --service  Wait for activation in the background (Linux)"
+            );
+            return Ok(());
+        }
+        _ => anyhow::bail!("Usage: scrapdeck [--service]"),
+    };
     let root = match std::env::var_os("SCRAPDECK_DATA_DIR") {
         Some(path) => std::path::absolute(PathBuf::from(path))?,
         None => directories::ProjectDirs::from("", "", "scrapdeck")
@@ -28,12 +46,84 @@ fn run() -> Result<()> {
         .open(root.join("scrapdeck.lock"))?;
     match lock.try_lock() {
         Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) if service => return Ok(()),
         Err(std::fs::TryLockError::WouldBlock) => return summon(&root),
         Err(error) => return Err(error.into()),
     }
 
     let store = store::Store::open(root)?;
     store.recover()?;
+    #[cfg(unix)]
+    let (_socket, signals) = match listen(&store.root) {
+        Ok((socket, receiver)) => (Some(socket), Some(receiver)),
+        Err(error) if service => return Err(error.context("Starting the desktop service")),
+        Err(error) => {
+            eprintln!("Scrapdeck: window activation socket unavailable: {error:#}");
+            (None, None)
+        }
+    };
+    let startup_error = Rc::new(RefCell::new(None));
+    let error_slot = startup_error.clone();
+    let app = gpui_platform::application().with_quit_mode(QuitMode::Explicit);
+    app.run(move |cx| {
+        if service && cx.primary_display().is_none() {
+            error_slot.replace(Some(anyhow::anyhow!(
+                "The desktop service needs a graphical session"
+            )));
+            cx.quit();
+            return;
+        }
+        gpui_component::init(cx);
+        gpui_component::Theme::change(gpui_component::ThemeMode::Dark, None, cx);
+        ui::bind_keys(cx);
+        if !service {
+            if let Err(error) = open_workspace(&store, cx) {
+                error_slot.replace(Some(error));
+                cx.quit();
+                return;
+            }
+            cx.on_window_closed(|cx, _| {
+                if cx.windows().is_empty() {
+                    cx.quit();
+                }
+            })
+            .detach();
+        }
+        #[cfg(unix)]
+        if let Some(signals) = signals {
+            cx.spawn(async move |cx| {
+                while signals.recv().await.is_ok() {
+                    let result = cx.update(|cx| activate_workspace(&store, cx));
+                    if let Err(error) = result {
+                        eprintln!("Scrapdeck: activation failed: {error:#}");
+                    }
+                }
+            })
+            .detach();
+        }
+    });
+    match startup_error.take() {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+#[cfg(unix)]
+fn activate_workspace(store: &store::Store, cx: &mut App) -> Result<()> {
+    let Some(window) = cx.windows().first().copied() else {
+        return open_workspace(store, cx);
+    };
+    window.update(cx, |_, window, cx| {
+        cx.activate(true);
+        if !window.is_window_active()
+            && !(cx.primary_display().is_some() && sway("move scratchpad, scratchpad show"))
+        {
+            window.activate_window();
+        }
+    })
+}
+
+fn open_workspace(store: &store::Store, cx: &mut App) -> Result<()> {
     let mut spaces = store.load()?;
     if spaces.is_empty() {
         spaces.push(store.create("Inbox".into())?);
@@ -42,80 +132,33 @@ fn run() -> Result<()> {
         .active()?
         .and_then(|id| spaces.iter().position(|space| space.id == id))
         .unwrap_or(0);
-    #[cfg(unix)]
-    let (_socket, signals) = match listen(&store.root) {
-        Ok((socket, receiver)) => (Some(socket), Some(receiver)),
-        Err(error) => {
-            eprintln!("Scrapdeck: window activation socket unavailable: {error:#}");
-            (None, None)
-        }
-    };
-    let startup_error = Rc::new(RefCell::new(None));
-    let error_slot = startup_error.clone();
-    let app = gpui_platform::application();
-    app.run(move |cx| {
-        gpui_component::init(cx);
-        gpui_component::Theme::change(gpui_component::ThemeMode::Dark, None, cx);
-        ui::bind_keys(cx);
-        let options = WindowOptions {
-            app_id: Some("scrapdeck".into()),
-            titlebar: Some(TitlebarOptions {
-                title: Some("Scrapdeck".into()),
-                ..Default::default()
-            }),
-            window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-                None,
-                size(px(1130.), px(740.)),
-                cx,
-            ))),
-            window_min_size: Some(size(px(675.), px(440.))),
+    let options = WindowOptions {
+        app_id: Some("scrapdeck".into()),
+        titlebar: Some(TitlebarOptions {
+            title: Some("Scrapdeck".into()),
             ..Default::default()
-        };
-        let handle = cx.open_window(options, move |window, cx| {
-            let workspace = cx.new(|cx| ui::Workspace::new(store, spaces, active, window, cx));
-            let weak = workspace.downgrade();
-            window.on_window_should_close(cx, move |_, cx| {
-                weak.update(cx, |workspace, cx| workspace.can_close(cx))
-                    .unwrap_or(true)
-            });
-            cx.new(|cx| gpui_component::Root::new(workspace, window, cx))
+        }),
+        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
+            None,
+            size(px(1130.), px(740.)),
+            cx,
+        ))),
+        window_min_size: Some(size(px(675.), px(440.))),
+        ..Default::default()
+    };
+    let store = store.clone();
+    cx.open_window(options, move |window, cx| {
+        let workspace = cx.new(|cx| ui::Workspace::new(store, spaces, active, window, cx));
+        let weak = workspace.downgrade();
+        window.on_window_should_close(cx, move |_, cx| {
+            weak.update(cx, |workspace, cx| workspace.can_close(cx))
+                .unwrap_or(true)
         });
-        match handle {
-            Ok(_handle) => {
-                cx.activate(true);
-                #[cfg(unix)]
-                if let Some(signals) = signals {
-                    cx.spawn(async move |cx| {
-                        while signals.recv().await.is_ok() {
-                            let _ = _handle.update(cx, |_, window, cx| {
-                                cx.activate(true);
-                                if !window.is_window_active()
-                                    && !sway("move scratchpad, scratchpad show")
-                                {
-                                    window.activate_window();
-                                }
-                            });
-                        }
-                    })
-                    .detach();
-                }
-                cx.on_window_closed(|cx, _| {
-                    if cx.windows().is_empty() {
-                        cx.quit();
-                    }
-                })
-                .detach();
-            }
-            Err(error) => {
-                error_slot.replace(Some(error.context("Could not open the window")));
-                cx.quit();
-            }
-        }
-    });
-    match startup_error.take() {
-        Some(error) => Err(error),
-        None => Ok(()),
-    }
+        cx.new(|cx| gpui_component::Root::new(workspace, window, cx))
+    })
+    .context("Could not open the window")?;
+    cx.activate(true);
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -194,4 +237,52 @@ pub fn sway(action: &str) -> bool {
     }
     let _ = action;
     false
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::{activate_workspace, store::Store};
+    use anyhow::{Context, Result};
+    use gpui::QuitMode;
+    use std::{cell::RefCell, rc::Rc};
+
+    #[test]
+    fn activation_opens_reuses_and_reopens_a_window() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = Store::open(root.path().into())?;
+        let outcome = Rc::new(RefCell::new(None));
+        let result_slot = outcome.clone();
+
+        gpui_platform::headless()
+            .with_quit_mode(QuitMode::Explicit)
+            .run(move |cx| {
+                gpui_component::init(cx);
+                cx.spawn(async move |cx| {
+                    let result = cx.update(|cx| -> Result<()> {
+                        assert!(cx.windows().is_empty());
+                        activate_workspace(&store, cx)?;
+                        let first = cx.windows()[0];
+                        activate_workspace(&store, cx)?;
+                        assert_eq!(cx.windows(), [first]);
+                        first.update(cx, |_, window, _| window.remove_window())?;
+                        Ok(())
+                    });
+                    let result = result.and_then(|()| {
+                        cx.update(|cx| {
+                            assert!(cx.windows().is_empty());
+                            activate_workspace(&store, cx)?;
+                            assert_eq!(cx.windows().len(), 1);
+                            assert_eq!(store.load()?.len(), 1);
+                            Ok(())
+                        })
+                    });
+                    result_slot.replace(Some(result));
+                    cx.update(|cx| cx.quit());
+                })
+                .detach();
+            });
+        outcome
+            .take()
+            .context("Window exited before completing the test")?
+    }
 }
