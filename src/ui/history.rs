@@ -148,6 +148,90 @@ impl Workspace {
         cx.notify();
     }
 
+    /// Reloads the list when something is copied or removed while History or the clipboard
+    /// sidebar shows it. The service reports a change count, so this costs one small request a
+    /// second while either is open.
+    pub(super) fn watch_history(window: &mut Window, cx: &mut Context<Self>) {
+        cx.spawn_in(window, async move |this, cx| {
+            let mut seen = None;
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let Ok(visible) =
+                    this.update(cx, |this, _| this.history.open || this.clipboard_open)
+                else {
+                    return;
+                };
+                if !visible {
+                    continue;
+                }
+                let changes = cx
+                    .background_spawn(async {
+                        match request(Command::Status) {
+                            Ok(Reply::Status { changes, .. }) => Some(changes),
+                            _ => None,
+                        }
+                    })
+                    .await;
+                if seen.is_some() && changes.is_some() && changes != seen {
+                    let _ = this.update_in(cx, |this, window, cx| this.refresh_history(window, cx));
+                }
+                seen = changes.or(seen);
+            }
+        })
+        .detach();
+    }
+
+    /// Replaces the first page in place, keeping the selection and loaded thumbnails.
+    fn refresh_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.history.busy {
+            return;
+        }
+        self.history.generation += 1;
+        let generation = self.history.generation;
+        let query = self.history.query.read(cx).value().to_string();
+        let selected = self
+            .history
+            .entries
+            .get(self.history.selected)
+            .map(|entry| entry.id);
+        cx.spawn_in(window, async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    request(Command::List {
+                        query,
+                        before: None,
+                    })
+                })
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                let history = &mut this.history;
+                let Ok(Reply::Page {
+                    entries,
+                    next_before,
+                    recording,
+                }) = result
+                else {
+                    return;
+                };
+                if history.generation != generation {
+                    return;
+                }
+                history.selected = selected
+                    .and_then(|id| entries.iter().position(|entry| entry.id == id))
+                    .unwrap_or(0);
+                history
+                    .thumbnails
+                    .retain(|id, _| entries.iter().any(|entry| entry.id == *id));
+                history.entries = entries;
+                history.next = next_before;
+                history.recording = Some(recording);
+                this.load_thumbnails(window, cx);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// Loads thumbnails for listed images one at a time, keeping those already loaded.
     fn load_thumbnails(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let history = &mut self.history;

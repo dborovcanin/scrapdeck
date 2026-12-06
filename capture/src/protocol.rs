@@ -82,6 +82,9 @@ pub enum Reply {
     Status {
         recording: bool,
         generation: u64,
+        /// Changes whenever entries are added or removed, so viewers know to reload.
+        #[serde(default)]
+        changes: u64,
     },
     Page {
         entries: Vec<Entry>,

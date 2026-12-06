@@ -181,6 +181,7 @@ fn recording_generation() -> Result<Option<u64>> {
         Reply::Status {
             recording: true,
             generation,
+            ..
         } => Ok(Some(generation)),
         _ => Ok(None),
     }

@@ -18,6 +18,8 @@ pub(crate) struct History {
     db: Connection,
     recording: bool,
     generation: u64,
+    /// Counts added and removed entries since the service started.
+    changes: u64,
     restored: Option<(Instant, u64)>,
 }
 
@@ -53,6 +55,7 @@ impl History {
             db,
             recording,
             generation: generation as u64,
+            changes: 0,
             restored: None,
         })
     }
@@ -61,6 +64,7 @@ impl History {
         Reply::Status {
             recording: self.recording,
             generation: self.generation,
+            changes: self.changes,
         }
     }
 
@@ -192,6 +196,7 @@ impl History {
         )?;
         Self::prune(&transaction)?;
         transaction.commit()?;
+        self.changes += 1;
         Ok(())
     }
 
@@ -263,6 +268,7 @@ impl History {
                 params![text, folded, (text.len() + folded.len()) as i64, kind, file_label],
             )?;
             Self::prune(&transaction)?;
+            self.changes += 1;
         }
         transaction.commit()?;
         Ok(())
@@ -288,6 +294,7 @@ impl History {
                 let removed = self.db.execute("DELETE FROM history WHERE id = ?1", [id])?;
                 ensure!(removed > 0, "Clipboard entry no longer exists");
                 self.generation = self.generation.wrapping_add(1);
+                self.changes += 1;
             }
             Command::Pause | Command::Resume => {
                 let recording = matches!(message.command, Command::Resume);
@@ -300,6 +307,7 @@ impl History {
             Command::Clear => {
                 self.db.execute("DELETE FROM history", [])?;
                 self.generation = self.generation.wrapping_add(1);
+                self.changes += 1;
             }
             Command::Ingest { generation, text } => self.ingest(generation, &text)?,
         }
@@ -397,6 +405,7 @@ mod tests {
             [2, 1]
         );
         assert_eq!(next_before, None);
+        assert_eq!(history.changes, (PAGE_SIZE + 2) as u64);
         let Reply::Page { entries, .. } = history.list("  1 CAFÉ  ", None)? else {
             bail!("Expected a page for words in any order");
         };

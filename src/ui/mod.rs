@@ -358,6 +358,8 @@ impl Workspace {
         })
         .detach();
         // Pick up config.toml edits, such as a new theme from dotfiles, when the window returns.
+        #[cfg(target_os = "linux")]
+        Self::watch_history(window, cx);
         cx.observe_window_activation(window, |this, window, cx| {
             if !window.is_window_active() {
                 return;
