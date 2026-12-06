@@ -1635,7 +1635,7 @@ impl Workspace {
                 in_view(position).then(|| self.tile(card, position, cx))
             }))
             .when(
-                zoom >= 0.35 && !self.pan_mode && self.pan.is_none(),
+                zoom >= CONTROLS_ZOOM && !self.pan_mode && self.pan.is_none(),
                 |board| {
                     board.children(space.cards.iter().filter_map(|card| {
                         let position = offset + point(px(card.x * zoom), px(card.y * zoom));
@@ -1715,7 +1715,7 @@ impl Workspace {
                     .collect::<Vec<_>>(),
             );
             let at = offset + route.label * zoom;
-            if zoom < 0.35 || (visible.size.width > px(0.) && !visible.contains(&at)) {
+            if zoom < CONTROLS_ZOOM || (visible.size.width > px(0.) && !visible.contains(&at)) {
                 continue;
             }
             let (source, target) = (link.source, link.target);
@@ -1873,7 +1873,7 @@ impl Workspace {
                         Some((id, event.position - this.viewport.get().origin - position));
                 }),
             )
-            .when(zoom >= 0.35, |tile| {
+            .when(zoom >= CONTROLS_ZOOM, |tile| {
                 tile.child(
                     div()
                         .absolute()
@@ -2849,8 +2849,8 @@ fn card_face(card: &Card, preview: Option<PathBuf>, selected: bool, zoom: f32, c
         .bg(colors.secondary)
         .p(px(12. * zoom))
         .overflow_hidden();
-    if zoom < 0.35 {
-        return face;
+    if zoom < DETAIL_ZOOM {
+        return overview_face(face, card, preview, zoom);
     }
     face.child(
         div()
@@ -2885,6 +2885,48 @@ fn card_face(card: &Card, preview: Option<PathBuf>, selected: bool, zoom: f32, c
                 .child(excerpt(&annotation.body, 75)),
         )
     })
+}
+
+/// Below this zoom a block shows only its title or image, at a size that stays readable.
+const DETAIL_ZOOM: f32 = 0.55;
+/// Below this zoom blocks hide their info button, connector, and link labels.
+const CONTROLS_ZOOM: f32 = 0.35;
+
+fn overview_face(face: Div, card: &Card, preview: Option<PathBuf>, zoom: f32) -> Div {
+    // Too small to read even at the minimum size: keep the shape only.
+    if zoom < 0.2 {
+        return face;
+    }
+    let size = (30. * zoom).clamp(9., 13.);
+    let line = size * 1.3;
+    let room = HEIGHT * zoom - 24. * zoom;
+    if let Some(path) = preview {
+        return face.child(
+            img(path)
+                .size_full()
+                .rounded_sm()
+                .object_fit(ObjectFit::Contain),
+        );
+    }
+    let title = match &card.content {
+        Content::Link { url } => link_preview(url).0.to_owned(),
+        content => scrapdeck_core::search::title(content.label()),
+    };
+    face.child(
+        div()
+            .w_full()
+            .min_w_0()
+            .when(zoom >= CONTROLS_ZOOM, |title| {
+                title.pr(px((23. * zoom).max(14.)))
+            })
+            .text_size(px(size))
+            .line_height(px(line))
+            .font_weight(FontWeight::MEDIUM)
+            .overflow_hidden()
+            .text_ellipsis()
+            .line_clamp(((room / line).floor() as usize).max(1))
+            .child(title),
+    )
 }
 
 fn card_preview(
