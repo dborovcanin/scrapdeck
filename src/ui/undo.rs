@@ -189,6 +189,10 @@ impl Workspace {
         let canvas = self.space().id;
         self.changing_deletion = true;
         self.reload_revision += 1;
+        // Moves show at once, so a dropped block does not jump back while the write lands.
+        if let Change::Move(moves) = &change {
+            self.place(canvas, moves, true);
+        }
         let operation = change.clone();
         let reply = self
             .writer
@@ -207,6 +211,9 @@ impl Workspace {
                         }
                     }
                     Err(error) => {
+                        if let Change::Move(moves) = &change {
+                            this.place(canvas, moves, false);
+                        }
                         let message = match replay {
                             Some(redo) => {
                                 this.undo.discard(canvas, redo);
@@ -224,6 +231,18 @@ impl Workspace {
         })
         .detach();
         cx.notify();
+    }
+
+    /// Puts moved blocks where the move takes them, or back where they were.
+    fn place(&mut self, canvas: Uuid, moves: &[Moved], after: bool) {
+        let Some(space) = self.spaces.iter_mut().find(|space| space.id == canvas) else {
+            return;
+        };
+        for &(id, before, moved) in moves {
+            if let Some(card) = space.cards.iter_mut().find(|card| card.id == id) {
+                (card.x, card.y) = if after { moved } else { before };
+            }
+        }
     }
 
     fn show_committed(

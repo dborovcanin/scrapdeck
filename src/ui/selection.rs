@@ -354,7 +354,14 @@ mod tests {
                                 window,
                                 cx,
                             );
-                        })?;
+                            // The drop shows before the write lands, so nothing jumps back.
+                            let card = view.space().cards.iter().find(|card| card.id == second.id);
+                            anyhow::ensure!(
+                                card.map(|card| (card.x, card.y))
+                                    == Some((second.x + 30., second.y + 10.))
+                            );
+                            anyhow::Ok(())
+                        })??;
                         cx.background_executor()
                             .timer(Duration::from_millis(100))
                             .await;
