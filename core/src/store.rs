@@ -13,9 +13,12 @@ use std::{
 use uuid::Uuid;
 
 pub const MIN_ZOOM: f32 = 0.125;
-// Grown by less than BLOCK_GAP, so blocks laid out at the earlier size do not overlap.
-pub const BLOCK_WIDTH: f32 = 230.;
-pub const BLOCK_HEIGHT: f32 = 186.;
+/// The size of a new block. Each block keeps its own size once it is resized.
+pub const BLOCK_WIDTH: f32 = 260.;
+pub const BLOCK_HEIGHT: f32 = 210.;
+pub const MIN_BLOCK_WIDTH: f32 = 120.;
+pub const MIN_BLOCK_HEIGHT: f32 = 80.;
+pub const MAX_BLOCK_SIZE: f32 = 2400.;
 pub const BLOCK_GAP: f32 = 23.;
 const STALE_IMPORT: std::time::Duration = std::time::Duration::from_secs(600);
 pub const MAX_ZOOM: f32 = 2.0;
@@ -62,6 +65,24 @@ pub struct Card {
     pub annotations: Vec<Annotation>,
     pub x: f32,
     pub y: f32,
+    pub width: f32,
+    pub height: f32,
+}
+
+impl Card {
+    /// A block of the default size at a canvas position.
+    pub fn new(id: Uuid, captured_at: Timestamp, content: Content, x: f32, y: f32) -> Self {
+        Self {
+            id,
+            captured_at,
+            content,
+            annotations: Vec::new(),
+            x,
+            y,
+            width: BLOCK_WIDTH,
+            height: BLOCK_HEIGHT,
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -247,7 +268,7 @@ impl Store {
         let db = self.reader.lock().unwrap();
         let mut spaces_query = db.prepare("SELECT id, name FROM spaces ORDER BY rowid")?;
         let mut cards_query = db.prepare(
-            "SELECT id, captured_at, content, x, y FROM cards
+            "SELECT id, captured_at, content, x, y, width, height FROM cards
              WHERE space = ?1 AND deleted_seq IS NULL ORDER BY rowid",
         )?;
         let mut annotations_query = db.prepare(
@@ -311,7 +332,7 @@ impl Store {
         };
         let limit = limit.clamp(1, 200) as i64;
         let mut cards = tx.prepare_cached(
-            "SELECT id, captured_at, content, x, y,
+            "SELECT id, captured_at, content, x, y, width, height,
                     EXISTS (SELECT 1 FROM favorites WHERE card = cards.id)
              FROM cards WHERE space = ?1 AND deleted_seq IS NULL ORDER BY rowid DESC LIMIT ?2",
         )?;
@@ -328,7 +349,7 @@ impl Store {
                     })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            blocks.push((read_card(row, annotations)?, row.get(5)?));
+            blocks.push((read_card(row, annotations)?, row.get(7)?));
         }
         let mut links = tx.prepare_cached(
             "WITH page AS (
@@ -591,8 +612,8 @@ impl Store {
             _ => None,
         };
         tx.execute(
-            "INSERT INTO cards (id, space, captured_at, content, attachment, x, y)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO cards (id, space, captured_at, content, attachment, x, y, width, height)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 card.id.to_string(),
                 space.to_string(),
@@ -600,7 +621,9 @@ impl Store {
                 serde_json::to_string(&card.content)?,
                 key,
                 card.x,
-                card.y
+                card.y,
+                card.width,
+                card.height
             ],
         )?;
         event(
@@ -627,14 +650,7 @@ impl Store {
         let mut db = self.db.lock().unwrap();
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (x, y) = Self::append_position(&tx, space)?;
-        let mut card = Card {
-            id,
-            captured_at,
-            content,
-            annotations: Vec::new(),
-            x,
-            y,
-        };
+        let mut card = Card::new(id, captured_at, content, x, y);
         Self::insert_card(&tx, space, &card)?;
         if let Some(note) = annotation.filter(|note| !note.trim().is_empty()) {
             card.annotations
@@ -656,14 +672,7 @@ impl Store {
         let (x, mut y) = Self::append_position(&tx, space)?;
         let mut cards = Vec::with_capacity(captures.len());
         for (id, content) in captures {
-            let card = Card {
-                id,
-                captured_at,
-                content,
-                annotations: Vec::new(),
-                x,
-                y,
-            };
+            let card = Card::new(id, captured_at, content, x, y);
             Self::insert_card(&tx, space, &card)?;
             cards.push(card);
             y += BLOCK_HEIGHT + BLOCK_GAP;
@@ -674,9 +683,9 @@ impl Store {
 
     fn append_position(tx: &Connection, space: Uuid) -> Result<(f32, f32)> {
         Ok(tx.query_row(
-            "SELECT coalesce(min(x), ?2), coalesce(max(y) + ?3, ?2) FROM cards
+            "SELECT coalesce(min(x), ?2), coalesce(max(y + height) + ?2, ?2) FROM cards
              WHERE space = ?1 AND deleted_seq IS NULL",
-            params![space.to_string(), BLOCK_GAP, BLOCK_HEIGHT + BLOCK_GAP],
+            params![space.to_string(), BLOCK_GAP],
             |row| Ok((row.get(0)?, row.get(1)?)),
         )?)
     }
@@ -694,14 +703,7 @@ impl Store {
         let mut db = self.db.lock().unwrap();
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let (x, y) = Self::append_position(&tx, space)?;
-        let mut card = Card {
-            id: Uuid::new_v4(),
-            captured_at: Utc::now(),
-            content: Content::Text { text },
-            annotations: Vec::new(),
-            x,
-            y,
-        };
+        let mut card = Card::new(Uuid::new_v4(), Utc::now(), Content::Text { text }, x, y);
         Self::insert_card(&tx, space, &card)?;
         card.annotations
             .push(Self::write_annotation(&tx, space, card.id, None, note)?);
@@ -809,6 +811,21 @@ impl Store {
         Ok(())
     }
 
+    pub fn resize_card(&self, space: Uuid, id: Uuid, width: f32, height: f32) -> Result<()> {
+        anyhow::ensure!(
+            (MIN_BLOCK_WIDTH..=MAX_BLOCK_SIZE).contains(&width)
+                && (MIN_BLOCK_HEIGHT..=MAX_BLOCK_SIZE).contains(&height),
+            "Invalid block size."
+        );
+        let changed = self.db.lock().unwrap().execute(
+            "UPDATE cards SET width = ?1, height = ?2
+             WHERE id = ?3 AND space = ?4 AND deleted_seq IS NULL",
+            params![width, height, id.to_string(), space.to_string()],
+        )?;
+        anyhow::ensure!(changed == 1, "This capture is no longer on the canvas.");
+        Ok(())
+    }
+
     pub fn delete_card(&self, space: Uuid, card: Uuid) -> Result<()> {
         self.change_presence(space, &[card], &[], false)?;
         Ok(())
@@ -891,8 +908,9 @@ impl Store {
                     })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
-            let mut query =
-                tx.prepare("SELECT id, captured_at, content, x, y FROM cards WHERE id = ?1")?;
+            let mut query = tx.prepare(
+                "SELECT id, captured_at, content, x, y, width, height FROM cards WHERE id = ?1",
+            )?;
             let mut rows = query.query([&card_id])?;
             read_card(rows.next()?.context("Missing capture")?, annotations)?
         };
@@ -1078,6 +1096,8 @@ fn read_card(row: &rusqlite::Row<'_>, annotations: Vec<Annotation>) -> Result<Ca
         content: serde_json::from_str(row.get_ref(2)?.as_str()?)?,
         x: row.get(3)?,
         y: row.get(4)?,
+        width: row.get(5)?,
+        height: row.get(6)?,
         annotations,
     })
 }
@@ -1313,19 +1333,46 @@ mod tests {
     }
 
     #[test]
+    fn resized_blocks_keep_their_size_and_push_new_blocks_below() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let store = Store::open(temp.path().into())?;
+        let space = store.create("Canvas".into())?;
+        let tall = store.add_text(space.id, "Tall".into(), None)?;
+        assert_eq!((tall.width, tall.height), (BLOCK_WIDTH, BLOCK_HEIGHT));
+        store.resize_card(space.id, tall.id, 400., 500.)?;
+        assert!(store.resize_card(space.id, tall.id, 10., 500.).is_err());
+        assert!(
+            store
+                .resize_card(space.id, tall.id, f32::NAN, 500.)
+                .is_err()
+        );
+        assert!(
+            store
+                .resize_card(Uuid::new_v4(), tall.id, 400., 500.)
+                .is_err()
+        );
+        let next = store.add_text(space.id, "Next".into(), None)?;
+        assert_eq!(next.y, tall.y + 500. + BLOCK_GAP);
+        drop(store);
+        let store = Store::open(temp.path().into())?;
+        let cards = &store.load()?[0].cards;
+        assert_eq!((cards[0].width, cards[0].height), (400., 500.));
+        Ok(())
+    }
+
+    #[test]
     fn link_labels_survive_reopen_and_endpoints_must_share_a_canvas() -> Result<()> {
         let temp = tempfile::tempdir()?;
         let store = Store::open(temp.path().into())?;
         let space = store.create("Canvas".into())?;
         let other = store.create("Other".into())?;
-        let card = Card {
-            id: Uuid::new_v4(),
-            captured_at: Utc::now(),
-            content: Content::text("Capture".into()),
-            x: 0.,
-            y: 0.,
-            annotations: Vec::new(),
-        };
+        let card = Card::new(
+            Uuid::new_v4(),
+            Utc::now(),
+            Content::text("Capture".into()),
+            0.,
+            0.,
+        );
         let target = Card {
             id: Uuid::new_v4(),
             ..card.clone()
@@ -1365,14 +1412,13 @@ mod tests {
         let removed = store.create("Testing".into())?;
         store.select(removed.id)?;
         store.rename_space(kept.id, "Notes")?;
-        let capture = Card {
-            id: Uuid::new_v4(),
-            captured_at: Utc::now(),
-            content: Content::text("Capture".into()),
-            annotations: Vec::new(),
-            x: 10.,
-            y: 20.,
-        };
+        let capture = Card::new(
+            Uuid::new_v4(),
+            Utc::now(),
+            Content::text("Capture".into()),
+            10.,
+            20.,
+        );
         store.save(removed.id, &capture)?;
         store.save_annotation(removed.id, capture.id, None, "Annotation".into())?;
         store.set_favorite(capture.id, true)?;
@@ -1446,19 +1492,21 @@ mod tests {
         let temp = tempfile::tempdir()?;
         let store = Store::open(temp.path().into())?;
         let space = store.create("Inbox".into())?;
-        let card = Card {
-            id: Uuid::new_v4(),
-            captured_at: Utc::now(),
-            content: Content::text("Capture".into()),
-            annotations: Vec::new(),
-            x: 0.,
-            y: 0.,
-        };
+        let mut card = Card::new(
+            Uuid::new_v4(),
+            Utc::now(),
+            Content::text("Capture".into()),
+            0.,
+            0.,
+        );
+        card.width = 300.;
         store.save(space.id, &card)?;
         {
             let db = store.db.lock().unwrap();
             db.execute_batch(
-                "DROP TABLE reminders;
+                "ALTER TABLE cards DROP COLUMN width;
+                ALTER TABLE cards DROP COLUMN height;
+                DROP TABLE reminders;
                 DROP TABLE favorites;
                 ALTER TABLE events DROP COLUMN kind;
                 DROP TRIGGER cards_indexed;
@@ -1481,7 +1529,10 @@ mod tests {
         drop(store);
 
         let store = Store::open(temp.path().into())?;
-        let first = store.load()?[0].cards[0].annotations[0].clone();
+        let loaded = store.load()?[0].cards[0].clone();
+        // Blocks from before sizes were stored keep the size they were drawn at.
+        assert_eq!((loaded.width, loaded.height), (230., 186.));
+        let first = loaded.annotations[0].clone();
         assert_eq!(first.body, "First note");
         let second = store.save_annotation(space.id, card.id, None, "Second note".into())?;
         let edited =
@@ -1521,14 +1572,7 @@ mod tests {
             unreachable!();
         };
         let attachment = store.path(key)?;
-        let first = Card {
-            id,
-            captured_at: Utc::now(),
-            content,
-            annotations: Vec::new(),
-            x: 123.,
-            y: 456.,
-        };
+        let first = Card::new(id, Utc::now(), content, 123., 456.);
         let second = Card {
             id: Uuid::new_v4(),
             content: Content::text("Second capture".into()),
@@ -1597,14 +1641,7 @@ mod tests {
             unreachable!()
         };
         let path = store.path(key)?;
-        let card = Card {
-            id,
-            captured_at: Utc::now(),
-            content,
-            annotations: Vec::new(),
-            x: 20.,
-            y: 40.,
-        };
+        let card = Card::new(id, Utc::now(), content, 20., 40.);
         store.save(space.id, &card)?;
         store.save_annotation(space.id, id, None, "What mattered".into())?;
         store.save_annotation(space.id, id, None, "Captured".into())?;

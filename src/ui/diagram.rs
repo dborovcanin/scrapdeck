@@ -1,4 +1,4 @@
-use super::{HEIGHT, WIDTH};
+use super::card_bounds;
 use crate::store::Space;
 use gpui::{Bounds, Pixels, Point, Size, point, px, size};
 use std::collections::HashMap;
@@ -24,10 +24,13 @@ impl Side {
     }
 }
 
+/// A block's ID and its place and size on the canvas.
+type Block = (Uuid, Bounds<Pixels>);
+
 #[derive(Default)]
 pub(super) struct RouteCache {
     space: Option<Uuid>,
-    blocks: Vec<(Uuid, f32, f32)>,
+    blocks: Vec<Block>,
     links: Vec<(Uuid, Uuid)>,
     routes: Vec<Option<Route>>,
 }
@@ -40,7 +43,7 @@ pub(super) struct Route {
 
 impl RouteCache {
     pub fn get(&mut self, space: &Space) -> &[Option<Route>] {
-        let blocks = space.cards.iter().map(|card| (card.id, card.x, card.y));
+        let blocks = space.cards.iter().map(|card| (card.id, card_bounds(card)));
         let links = space.links.iter().map(|link| (link.source, link.target));
         if self.space != Some(space.id)
             || !blocks.clone().eq(self.blocks.iter().copied())
@@ -61,16 +64,8 @@ struct Port {
     peer_position: Pixels,
 }
 
-fn route_links(blocks: &[(Uuid, f32, f32)], links: &[(Uuid, Uuid)]) -> Vec<Option<Route>> {
-    let rectangles: HashMap<_, _> = blocks
-        .iter()
-        .map(|&(id, x, y)| {
-            (
-                id,
-                Bounds::new(point(px(x), px(y)), size(px(WIDTH), px(HEIGHT))),
-            )
-        })
-        .collect();
+fn route_links(blocks: &[Block], links: &[(Uuid, Uuid)]) -> Vec<Option<Route>> {
+    let rectangles: HashMap<_, _> = blocks.iter().copied().collect();
     let mut ports: HashMap<(Uuid, Side), Vec<Port>> = HashMap::new();
     let sides: Vec<_> = links
         .iter()
@@ -97,13 +92,18 @@ fn route_links(blocks: &[(Uuid, f32, f32)], links: &[(Uuid, Uuid)]) -> Vec<Optio
         .collect();
 
     let mut lanes = vec![[px(0.); 2]; links.len()];
-    for ((_, side), mut entries) in ports {
+    for ((key, side), mut entries) in ports {
         entries.sort_unstable_by(|a, b| {
             f32::from(a.peer_position)
                 .total_cmp(&f32::from(b.peer_position))
                 .then(a.link.cmp(&b.link))
         });
-        let edge = if side.vertical() { WIDTH } else { HEIGHT };
+        let block = rectangles[&key];
+        let edge = f32::from(if side.vertical() {
+            block.size.width
+        } else {
+            block.size.height
+        });
         let spacing = (edge / (entries.len() as f32 + 1.)).min(15.);
         let center = (entries.len() - 1) as f32 / 2.;
         for (slot, port) in entries.into_iter().enumerate() {
@@ -129,20 +129,21 @@ fn route_links(blocks: &[(Uuid, f32, f32)], links: &[(Uuid, Uuid)]) -> Vec<Optio
 }
 
 /// Routes the links of a block being dragged, spreading links that share a side like the canvas
-/// does. Positions are in screen pixels at `zoom`; each peer is `(id, position, outgoing)`.
+/// does. Bounds are in screen pixels at `zoom`; each peer is `(id, bounds, outgoing)`.
 pub(super) fn drag_routes(
-    moving: (Uuid, Point<Pixels>),
-    peers: &[(Uuid, Point<Pixels>, bool)],
+    moving: Block,
+    peers: &[(Uuid, Bounds<Pixels>, bool)],
     zoom: f32,
 ) -> Vec<Vec<Point<Pixels>>> {
-    let world =
-        |position: Point<Pixels>| (f32::from(position.x) / zoom, f32::from(position.y) / zoom);
+    let world = |bounds: Bounds<Pixels>| {
+        Bounds::new(
+            bounds.origin / zoom,
+            size(bounds.size.width / zoom, bounds.size.height / zoom),
+        )
+    };
     let blocks: Vec<_> = std::iter::once(moving)
-        .chain(peers.iter().map(|&(id, position, _)| (id, position)))
-        .map(|(id, position)| {
-            let (x, y) = world(position);
-            (id, x, y)
-        })
+        .chain(peers.iter().map(|&(id, bounds, _)| (id, bounds)))
+        .map(|(id, bounds)| (id, world(bounds)))
         .collect();
     let links: Vec<_> = peers
         .iter()
@@ -163,9 +164,9 @@ pub(super) fn drag_routes(
 
 fn facing_sides(from: Bounds<Pixels>, to: Bounds<Pixels>) -> (Side, Side) {
     let delta = to.center() - from.center();
-    let horizontal_gap = delta.x.abs() - from.size.width;
-    let vertical_gap = delta.y.abs() - from.size.height;
-    let vertical = vertical_gap / HEIGHT > horizontal_gap / WIDTH;
+    let horizontal_gap = delta.x.abs() - (from.size.width + to.size.width) / 2.;
+    let vertical_gap = delta.y.abs() - (from.size.height + to.size.height) / 2.;
+    let vertical = vertical_gap / from.size.height > horizontal_gap / from.size.width;
     let (major, gap) = if vertical {
         (delta.y, vertical_gap)
     } else {
@@ -364,18 +365,29 @@ fn intersects(a: Point<Pixels>, b: Point<Pixels>, rect: Bounds<Pixels>) -> bool 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::{BLOCK_HEIGHT as HEIGHT, BLOCK_WIDTH as WIDTH};
+
+    fn block(x: f32, y: f32) -> Bounds<Pixels> {
+        Bounds::new(point(px(x), px(y)), size(px(WIDTH), px(HEIGHT)))
+    }
 
     #[test]
     fn dragged_links_on_one_side_keep_separate_lanes() {
-        let moving = (Uuid::from_u128(1), point(px(300.), px(400.)));
+        let scale = |bounds: Bounds<Pixels>, zoom: f32| {
+            Bounds::new(
+                bounds.origin * zoom,
+                size(bounds.size.width * zoom, bounds.size.height * zoom),
+            )
+        };
+        let moving = (Uuid::from_u128(1), block(300., 400.));
         // Two blocks above, both linking into the dragged block's top edge.
         let peers = [
-            (Uuid::from_u128(2), point(px(40.), px(0.)), false),
-            (Uuid::from_u128(3), point(px(560.), px(0.)), true),
+            (Uuid::from_u128(2), block(40., 0.), false),
+            (Uuid::from_u128(3), block(560., 0.), true),
         ];
         for zoom in [1., 0.5] {
-            let scaled = (moving.0, moving.1 * zoom);
-            let peers = peers.map(|(id, at, outgoing)| (id, at * zoom, outgoing));
+            let scaled = (moving.0, scale(moving.1, zoom));
+            let peers = peers.map(|(id, at, outgoing)| (id, scale(at, zoom), outgoing));
             let routes = drag_routes(scaled, &peers, zoom);
             assert_eq!(routes.len(), 2);
             let ends = [*routes[0].last().unwrap(), *routes[1].first().unwrap()];
@@ -389,7 +401,7 @@ mod tests {
         let (a, b, blocker) = (Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3));
         let bounds = Bounds::new(point(px(310.), px(20.)), size(px(WIDTH), px(HEIGHT)));
         let routes = route_links(
-            &[(a, 0., 0.), (b, 640., 90.), (blocker, 310., 20.)],
+            &[(a, block(0., 0.)), (b, block(640., 90.)), (blocker, bounds)],
             &[(a, b)],
         );
         let route = routes[0].as_ref().unwrap();
@@ -404,7 +416,10 @@ mod tests {
     #[test]
     fn reciprocal_links_use_different_attachment_points() {
         let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
-        let routes = route_links(&[(a, -100., -320.), (b, -100., 100.)], &[(a, b), (b, a)]);
+        let routes = route_links(
+            &[(a, block(-100., -320.)), (b, block(-100., 100.))],
+            &[(a, b), (b, a)],
+        );
         let outgoing = routes[0].as_ref().unwrap();
         let incoming = routes[1].as_ref().unwrap();
         assert_ne!(outgoing.points[0].x, incoming.points.last().unwrap().x);

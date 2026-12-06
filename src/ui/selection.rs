@@ -2,7 +2,7 @@
 //! empty canvas to select a box, and move, delete, or undo the selection as a group. Clicking a
 //! link's line selects the link the same way.
 
-use super::{HEIGHT, MoveCard, Panel, WIDTH, Workspace, undo};
+use super::{MoveCard, Panel, Workspace, card_bounds, undo};
 use gpui::prelude::*;
 use gpui::*;
 use gpui_component::ActiveTheme as _;
@@ -67,8 +67,8 @@ impl Workspace {
             .iter()
             .rev()
             .find(|card| {
-                ((card.x - 4.)..=(card.x + WIDTH + 16.)).contains(&x)
-                    && ((card.y - 4.)..=(card.y + HEIGHT + 4.)).contains(&y)
+                ((card.x - 4.)..=(card.x + card.width + 16.)).contains(&x)
+                    && ((card.y - 4.)..=(card.y + card.height + 4.)).contains(&y)
             })
             .map(|card| card.id)
     }
@@ -150,8 +150,7 @@ impl Workspace {
             point(from.x.max(to.x), from.y.max(to.y)),
         );
         for card in &self.space().cards {
-            let bounds = Bounds::new(point(px(card.x), px(card.y)), size(px(WIDTH), px(HEIGHT)));
-            if area.intersects(&bounds) && !selected.contains(&card.id) {
+            if area.intersects(&card_bounds(card)) && !selected.contains(&card.id) {
                 selected.push(card.id);
             }
         }

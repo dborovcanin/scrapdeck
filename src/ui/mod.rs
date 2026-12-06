@@ -225,7 +225,7 @@ struct PanGesture {
 
 struct DragPreview {
     face: Option<(Card, Option<PathBuf>)>,
-    related: Vec<(Uuid, Point<Pixels>, bool)>,
+    related: Vec<(Uuid, Bounds<Pixels>, bool)>,
     selected: bool,
     viewport: Rc<Cell<Bounds<Pixels>>>,
     zoom: f32,
@@ -248,8 +248,16 @@ impl Render for DragPreview {
         let bounds = self.viewport.get();
         let natural = window.mouse_position() - self.offset;
         let viewport = bounds.origin - (window.mouse_position() - self.cursor_offset);
-        let position = clamp_drag(natural, bounds, card_size(self.zoom)) - bounds.origin;
-        let related = diagram::drag_routes((self.id, position), &self.related, self.zoom);
+        let extent = self.face.as_ref().map_or_else(
+            || size(px(WIDTH * self.zoom), px(HEIGHT * self.zoom)),
+            |(card, _)| card_size(card, self.zoom),
+        );
+        let position = clamp_drag(natural, bounds, extent) - bounds.origin;
+        let related = diagram::drag_routes(
+            (self.id, Bounds::new(position, extent)),
+            &self.related,
+            self.zoom,
+        );
         let color = cx.theme().colors.muted_foreground.opacity(0.82);
         div().relative().child(
             div()
@@ -1153,7 +1161,7 @@ impl Workspace {
                 .cards
                 .iter()
                 .find(|card| card.id == id)
-                .map(|card| point(px(card.x + WIDTH / 2.), px(card.y + HEIGHT / 2.)))
+                .map(|card| card_bounds(card).center())
         };
         if let (Some(from), Some(to)) = (center(source), center(target)) {
             let middle = (from + to) / 2.;
@@ -1338,7 +1346,7 @@ impl Workspace {
         let space = self.space();
         if let Some(card) = space.cards.iter().find(|card| card.id == id) {
             let bounds = self.viewport.get();
-            let card_center = point(px(card.x + WIDTH / 2.), px(card.y + HEIGHT / 2.));
+            let card_center = card_bounds(card).center();
             self.view_offsets.insert(
                 space.id,
                 bounds.center() - bounds.origin - card_center * space.zoom,
@@ -1358,27 +1366,33 @@ impl Workspace {
         let step_x = WIDTH + MARGIN;
         let step_y = HEIGHT + MARGIN;
         let bucket = |x: f32, y: f32| ((x / step_x).floor() as i64, (y / step_y).floor() as i64);
-        let mut occupied: HashMap<(i64, i64), Vec<(f32, f32)>> = HashMap::new();
-        let positions = space.cards.iter().map(|card| (card.x, card.y)).chain(
+        // Each block is filed under every bucket it covers, so resized blocks count too.
+        let mut occupied: HashMap<(i64, i64), Vec<Bounds<Pixels>>> = HashMap::new();
+        let blocks = space.cards.iter().map(card_bounds).chain(
             self.pending
                 .iter()
                 .filter(|(owner, _, _)| *owner == space.id)
-                .map(|(_, _, position)| (position.x.into(), position.y.into())),
+                .map(|(_, _, position)| Bounds::new(*position, size(px(WIDTH), px(HEIGHT)))),
         );
         let mut count = 0;
-        for (x, y) in positions {
-            occupied.entry(bucket(x, y)).or_default().push((x, y));
+        for block in blocks {
+            let (left, top) = bucket(block.origin.x.into(), block.origin.y.into());
+            let (right, bottom) = bucket(block.right().into(), block.bottom().into());
+            for column in left..=right.min(left + 64) {
+                for row in top..=bottom.min(top + 64) {
+                    occupied.entry((column, row)).or_default().push(block);
+                }
+            }
             count += 1;
         }
         let free = |x: f32, y: f32| {
+            let slot = Bounds::new(point(px(x), px(y)), size(px(WIDTH), px(HEIGHT)));
             let (column, row) = bucket(x, y);
             (-1..=1).all(|dx| {
                 (-1..=1).all(|dy| {
-                    occupied.get(&(column + dx, row + dy)).is_none_or(|blocks| {
-                        blocks.iter().all(|(other_x, other_y)| {
-                            (x - other_x).abs() >= WIDTH || (y - other_y).abs() >= HEIGHT
-                        })
-                    })
+                    occupied
+                        .get(&(column + dx, row + dy))
+                        .is_none_or(|blocks| blocks.iter().all(|block| !block.intersects(&slot)))
                 })
             })
         };
@@ -1476,14 +1490,7 @@ impl Workspace {
             for (id, position, entry) in batch {
                 let result = (|| {
                     let content = entry.into_content(&store, id)?;
-                    let card = Card {
-                        id,
-                        captured_at: at,
-                        content,
-                        annotations: Vec::new(),
-                        x: position.x.into(),
-                        y: position.y.into(),
-                    };
+                    let card = Card::new(id, at, content, position.x.into(), position.y.into());
                     store.save(space, &card)?;
                     anyhow::Ok(card)
                 })();
@@ -1556,10 +1563,14 @@ impl Workspace {
         if self.space().id != moving.space || self.timeline.is_some() {
             return;
         }
+        let space = self.space();
+        let Some(card) = space.cards.iter().find(|card| card.id == moving.id) else {
+            return;
+        };
         let position = self.world_point(clamp_drag(
             window.mouse_position() - moving.offset.get(),
             self.viewport.get(),
-            card_size(self.space().zoom),
+            card_size(card, space.zoom),
         ));
         self.move_group(moving, position, window, cx);
     }
@@ -1631,10 +1642,13 @@ impl Workspace {
         let bounds = self.viewport.get();
         if let Some(first) = space.cards.first() {
             let mut min = point(first.x, first.y);
-            let mut max = point(first.x + WIDTH, first.y + HEIGHT);
+            let mut max = point(first.x + first.width, first.y + first.height);
             for card in &space.cards {
                 min = point(min.x.min(card.x), min.y.min(card.y));
-                max = point(max.x.max(card.x + WIDTH), max.y.max(card.y + HEIGHT));
+                max = point(
+                    max.x.max(card.x + card.width),
+                    max.y.max(card.y + card.height),
+                );
             }
             let zoom = ((f32::from(bounds.size.width) - 2. * MARGIN) / (max.x - min.x))
                 .min((f32::from(bounds.size.height) - 2. * MARGIN) / (max.y - min.y))
@@ -1731,9 +1745,8 @@ impl Workspace {
         let zoom = space.zoom;
         let offset = self.view_offset(space.id);
         let visible = Bounds::new(Point::default(), self.viewport.get().size);
-        let in_view = move |position| {
-            visible.size.width == px(0.)
-                || Bounds::new(position, card_size(zoom)).intersects(&visible)
+        let in_view = move |position, extent| {
+            visible.size.width == px(0.) || Bounds::new(position, extent).intersects(&visible)
         };
         let waiting = self.pending.iter().filter(|(id, _, _)| *id == space.id);
         let (connectors, labels) = self.canvas_links(offset, visible, cx);
@@ -1901,15 +1914,16 @@ impl Workspace {
             .children(space.cards.iter().filter_map(|card| {
                 let shift = self.group_offset(card.id, cx);
                 let position = offset + (point(px(card.x), px(card.y)) + shift) * zoom;
-                in_view(position).then(|| self.tile(card, position, cx))
+                in_view(position, card_size(card, zoom)).then(|| self.tile(card, position, cx))
             }))
             .when(
                 zoom >= CONTROLS_ZOOM && !self.pan_mode && self.pan.is_none(),
                 |board| {
                     board.children(space.cards.iter().filter_map(|card| {
                         let position = offset + point(px(card.x * zoom), px(card.y * zoom));
-                        (in_view(position) && self.dragged_card.get() != Some(card.id))
-                            .then(|| self.connector_handle(card.id, position, zoom, cx))
+                        (in_view(position, card_size(card, zoom))
+                            && self.dragged_card.get() != Some(card.id))
+                        .then(|| self.connector_handle(card, position, zoom, cx))
                     }))
                 },
             )
@@ -1917,7 +1931,7 @@ impl Workspace {
             .children(self.render_box(cx))
             .children(waiting.filter_map(|(owner, id, position)| {
                 let position = offset + *position * zoom;
-                in_view(position).then(|| {
+                in_view(position, size(px(WIDTH * zoom), px(HEIGHT * zoom))).then(|| {
                     div()
                         .id(SharedString::from(format!("{owner}-{id}")))
                         .absolute()
@@ -2096,15 +2110,16 @@ impl Workspace {
 
     fn connector_handle(
         &self,
-        id: Uuid,
+        card: &Card,
         position: Point<Pixels>,
         zoom: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
+        let (id, width, height) = (card.id, card.width, card.height);
         let space = self.space().id;
         let colors = cx.theme().colors;
         let viewport = self.viewport.clone();
-        let center = position + point(px(WIDTH * zoom), px(HEIGHT * zoom / 2.));
+        let center = position + point(px(width * zoom), px(height * zoom / 2.));
         div()
             .id(SharedString::from(format!("connector-{id}")))
             .absolute()
@@ -2276,9 +2291,13 @@ impl Workspace {
                                         .iter()
                                         .find(|card| card.id == peer)
                                         .filter(|peer| !group.contains(&peer.id))?;
+                                    let at = card_bounds(peer);
                                     Some((
                                         peer.id,
-                                        offset + point(px(peer.x * zoom), px(peer.y * zoom)),
+                                        Bounds::new(
+                                            offset + at.origin * zoom,
+                                            card_size(peer, zoom),
+                                        ),
                                         outgoing,
                                     ))
                                 })
@@ -3291,16 +3310,24 @@ fn connector_length(delta: Point<Pixels>) -> f32 {
     f32::from(delta.x).hypot(f32::from(delta.y))
 }
 
-fn card_size(zoom: f32) -> Size<Pixels> {
-    size(px(WIDTH * zoom), px(HEIGHT * zoom))
+/// A block's place and size on the canvas, in canvas units.
+fn card_bounds(card: &Card) -> Bounds<Pixels> {
+    Bounds::new(
+        point(px(card.x), px(card.y)),
+        size(px(card.width), px(card.height)),
+    )
+}
+
+fn card_size(card: &Card, zoom: f32) -> Size<Pixels> {
+    size(px(card.width * zoom), px(card.height * zoom))
 }
 
 fn card_face(card: &Card, preview: Option<PathBuf>, selected: bool, zoom: f32, cx: &App) -> Div {
     let colors = cx.theme().colors;
     let face = div()
         .text_color(colors.foreground)
-        .w(px(WIDTH * zoom))
-        .h(px(HEIGHT * zoom))
+        .w(px(card.width * zoom))
+        .h(px(card.height * zoom))
         .flex()
         .flex_col()
         .gap(px(8. * zoom))
@@ -3366,7 +3393,7 @@ fn overview_face(face: Div, card: &Card, preview: Option<PathBuf>, zoom: f32) ->
     }
     let size = (30. * zoom).clamp(9., 13.);
     let line = size * 1.3;
-    let room = HEIGHT * zoom - 24. * zoom;
+    let room = (card.height - 24.) * zoom;
     if let Some(path) = preview {
         return face.child(
             img(path)

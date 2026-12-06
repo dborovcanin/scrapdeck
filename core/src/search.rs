@@ -88,7 +88,7 @@ impl Store {
         let found = db
             .query_row(
                 "SELECT cards.space, spaces.name, cards.id, cards.captured_at, cards.content,
-                    cards.x, cards.y
+                    cards.x, cards.y, cards.width, cards.height
                  FROM cards JOIN spaces ON spaces.id = cards.space
                  WHERE cards.id = ?1 AND cards.deleted_seq IS NULL",
                 [&id],
@@ -98,13 +98,12 @@ impl Store {
                         row.get::<_, String>(1)?,
                         row.get::<_, String>(3)?,
                         row.get::<_, String>(4)?,
-                        row.get(5)?,
-                        row.get(6)?,
+                        [row.get(5)?, row.get(6)?, row.get(7)?, row.get(8)?],
                     ))
                 },
             )
             .optional()?;
-        let Some((canvas, canvas_name, captured_at, content, x, y)) = found else {
+        let Some((canvas, canvas_name, captured_at, content, [x, y, width, height])) = found else {
             return Ok(None);
         };
         let annotations = db
@@ -144,6 +143,8 @@ impl Store {
                 annotations,
                 x,
                 y,
+                width,
+                height,
             },
             links,
         }))
@@ -226,14 +227,13 @@ mod tests {
     use chrono::Utc;
 
     fn card(text: &str) -> Card {
-        Card {
-            id: Uuid::new_v4(),
-            captured_at: Utc::now(),
-            content: Content::text(text.into()),
-            annotations: Vec::new(),
-            x: 0.,
-            y: 0.,
-        }
+        Card::new(
+            Uuid::new_v4(),
+            Utc::now(),
+            Content::text(text.into()),
+            0.,
+            0.,
+        )
     }
 
     #[test]

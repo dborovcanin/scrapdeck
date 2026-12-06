@@ -457,20 +457,19 @@ mod tests {
     fn scoped_chat_includes_links_but_never_attachment_paths() {
         let first = Uuid::new_v4();
         let second = Uuid::new_v4();
-        let card = Card {
-            id: first,
-            content: Content::File {
+        let card = Card::new(
+            first,
+            Utc::now(),
+            Content::File {
                 name: "diagram.png".into(),
                 mime: "image/png".into(),
                 bytes: 123,
                 key: "private-attachment-key".into(),
                 preview: true,
             },
-            captured_at: Utc::now(),
-            annotations: Vec::new(),
-            x: 0.,
-            y: 0.,
-        };
+            0.,
+            0.,
+        );
         let space = Space {
             id: Uuid::new_v4(),
             name: "Design".into(),
