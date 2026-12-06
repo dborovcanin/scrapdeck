@@ -303,10 +303,12 @@ impl Picker {
                 match result {
                     Ok(_) if copy => window.remove_window(),
                     Ok(_) => {
+                        // Keep the loaded pages and the place in the list.
                         this.entries.retain(|entry| entry.id != id);
                         this.selected = this.selected.min(this.entries.len().saturating_sub(1));
                         this.preview = None;
-                        this.load(None, window, cx);
+                        this.load_preview(window, cx);
+                        this.load_more(window, cx);
                     }
                     Err(error) => this.message = Some(error.to_string()),
                 }
