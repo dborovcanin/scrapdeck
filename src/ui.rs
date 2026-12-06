@@ -48,6 +48,11 @@ enum Capture {
     Image(Image),
 }
 
+enum Deletion {
+    Delete(Uuid),
+    Restore(Uuid),
+}
+
 struct MoveCard {
     id: Uuid,
     space: Uuid,
@@ -94,6 +99,7 @@ pub struct Workspace {
     editing_annotation: Option<i64>,
     pending: Vec<(Uuid, Uuid, Point<Pixels>)>,
     saving_annotation: bool,
+    changing_deletion: bool,
     creating: bool,
     timeline: Option<Vec<Event>>,
     timeline_generation: u64,
@@ -155,6 +161,7 @@ impl Workspace {
             editing_annotation: None,
             pending: Vec::new(),
             saving_annotation: false,
+            changing_deletion: false,
             creating: false,
             timeline: None,
             timeline_generation: 0,
@@ -167,7 +174,11 @@ impl Workspace {
     }
 
     pub fn can_close(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.pending.is_empty() && !self.saving_annotation && !self.creating {
+        if self.pending.is_empty()
+            && !self.saving_annotation
+            && !self.changing_deletion
+            && !self.creating
+        {
             return true;
         }
         self.report(
@@ -287,7 +298,7 @@ impl Workspace {
                 })
                 .detach();
             }
-            Panel::Card(id) if !self.saving_annotation => {
+            Panel::Card(id) if !self.saving_annotation && !self.changing_deletion => {
                 let text = self.annotation.read(cx).value().to_string();
                 if text.trim().is_empty() {
                     self.report(true, "Enter an annotation", cx);
@@ -343,6 +354,60 @@ impl Workspace {
             }
             _ => {}
         }
+    }
+
+    fn change_deletion(&mut self, action: Deletion, window: &Window, cx: &mut Context<Self>) {
+        if self.changing_deletion || self.saving_annotation {
+            return;
+        }
+        let space_id = self.space().id;
+        let store = self.store.clone();
+        self.changing_deletion = true;
+        let task = cx.background_spawn(async move {
+            match action {
+                Deletion::Delete(id) => store
+                    .delete_card(space_id, id)
+                    .map(|()| (id, None, Some(id))),
+                Deletion::Restore(id) => store
+                    .restore_card(space_id, id)
+                    .map(|(card, next)| (id, Some(card), next)),
+            }
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.changing_deletion = false;
+                let (id, restored, last_deleted) = match result {
+                    Ok(change) => change,
+                    Err(error) => {
+                        this.report(true, format!("{error:#}"), cx);
+                        return;
+                    }
+                };
+                let active = this.space().id == space_id;
+                let Some(space) = this.spaces.iter_mut().find(|space| space.id == space_id) else {
+                    cx.notify();
+                    return;
+                };
+                space.last_deleted = last_deleted;
+                let message = if let Some(card) = restored {
+                    space.cards.push(card);
+                    "Block restored"
+                } else {
+                    space.cards.retain(|card| card.id != id);
+                    if active && this.panel == Panel::Card(id) {
+                        this.set_panel(Panel::Closed, window, cx);
+                    }
+                    "Block deleted"
+                };
+                if active && this.timeline.is_some() {
+                    this.load_timeline(window, cx);
+                }
+                this.report(false, message, cx);
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     fn paste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -840,24 +905,24 @@ impl Workspace {
             })
             .children(events.iter().enumerate().map(|(index, event)| {
                 let id = event.card;
-                let label = self
-                    .space()
-                    .cards
-                    .iter()
-                    .find(|card| card.id == id)
-                    .map(|card| excerpt(card.content.label(), 100))
-                    .unwrap_or_default();
+                let card = self.space().cards.iter().find(|card| card.id == id);
+                let label = card.map_or_else(
+                    || "Deleted block".to_owned(),
+                    |card| excerpt(card.content.label(), 100),
+                );
                 div()
                     .id(("event", index))
                     .mt_3()
                     .p_3()
                     .bg(colors.secondary)
                     .rounded_md()
-                    .cursor_pointer()
-                    .hover(move |row| row.bg(colors.border))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.set_panel(Panel::Card(id), window, cx)
-                    }))
+                    .when(card.is_some(), |row| {
+                        row.cursor_pointer()
+                            .hover(move |row| row.bg(colors.border))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.set_panel(Panel::Card(id), window, cx)
+                            }))
+                    })
                     .child(
                         div()
                             .text_xs()
@@ -939,6 +1004,26 @@ impl Workspace {
                         Content::Link { .. } => "Open link",
                         Content::File { .. } => "Open attachment",
                     };
+                    let card_actions = div()
+                        .mt_2()
+                        .flex()
+                        .gap_2()
+                        .child(
+                            button(cx, "open-card", action, false)
+                                .on_click(cx.listener(move |this, _, _, cx| this.open(id, cx))),
+                        )
+                        .when(
+                            !self.changing_deletion && !self.saving_annotation,
+                            |actions| {
+                                actions.child(
+                                    button(cx, "delete-block", "Delete block", false)
+                                        .text_color(colors.danger)
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.change_deletion(Deletion::Delete(id), window, cx);
+                                        })),
+                                )
+                            },
+                        );
                     section = section
                         .child(
                             div()
@@ -955,11 +1040,7 @@ impl Workspace {
                                 .text_sm()
                                 .child(excerpt(card.content.label(), 6000)),
                         )
-                        .child(
-                            button(cx, "open-card", action, false)
-                                .mt_2()
-                                .on_click(cx.listener(move |this, _, _, cx| this.open(id, cx))),
-                        )
+                        .child(card_actions)
                         .child(
                             div()
                                 .mt_5()
@@ -1257,6 +1338,26 @@ impl Render for Workspace {
                                         "Ctrl+V to paste"
                                     }),
                                 }),
+                            )
+                            .when_some(
+                                self.space()
+                                    .last_deleted
+                                    .filter(|_| !self.changing_deletion && !self.saving_annotation),
+                                |bar, id| {
+                                    bar.child(
+                                        button(cx, "undo-delete", "Undo delete", false)
+                                            .flex_shrink_0()
+                                            .py_0p5()
+                                            .text_xs()
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.change_deletion(
+                                                    Deletion::Restore(id),
+                                                    window,
+                                                    cx,
+                                                );
+                                            })),
+                                    )
+                                },
                             )
                             .child(div().flex_shrink_0().pl_3().child(
                                 if self.pending.is_empty() {

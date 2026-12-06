@@ -18,6 +18,7 @@ pub struct Space {
     pub id: Uuid,
     pub name: String,
     pub cards: Vec<Card>,
+    pub last_deleted: Option<Uuid>,
 }
 
 #[derive(Clone)]
@@ -140,7 +141,7 @@ impl Store {
                 PRAGMA user_version = 1;
                 COMMIT;",
             )?,
-            1 | 2 => {}
+            1..=3 => {}
             _ => bail!("This library was created by a newer Scrapdeck version."),
         }
         if version < 2 {
@@ -155,6 +156,16 @@ impl Store {
                 INSERT INTO annotations (card, body)
                     SELECT id, annotation FROM cards WHERE annotation <> '';
                 PRAGMA user_version = 2;
+                COMMIT;",
+            )?;
+        }
+        if version < 3 {
+            db.execute_batch(
+                "BEGIN IMMEDIATE;
+                ALTER TABLE cards ADD COLUMN deleted_seq INTEGER;
+                CREATE INDEX deleted_cards_by_space ON cards(space, deleted_seq DESC)
+                    WHERE deleted_seq IS NOT NULL;
+                PRAGMA user_version = 3;
                 COMMIT;",
             )?;
         }
@@ -211,11 +222,13 @@ impl Store {
         let db = self.db.lock().unwrap();
         let mut spaces_query = db.prepare("SELECT id, name FROM spaces ORDER BY rowid")?;
         let mut cards_query = db.prepare(
-            "SELECT id, captured_at, content, x, y FROM cards WHERE space = ?1 ORDER BY rowid",
+            "SELECT id, captured_at, content, x, y FROM cards
+             WHERE space = ?1 AND deleted_seq IS NULL ORDER BY rowid",
         )?;
         let mut annotations_query = db.prepare(
             "SELECT annotations.card, annotations.seq, annotations.body FROM annotations
-             JOIN cards ON cards.id = annotations.card WHERE cards.space = ?1
+             JOIN cards ON cards.id = annotations.card
+             WHERE cards.space = ?1 AND cards.deleted_seq IS NULL
              ORDER BY annotations.card, annotations.seq",
         )?;
         let mut result = Vec::new();
@@ -238,19 +251,16 @@ impl Store {
             let mut rows = cards_query.query([&id])?;
             while let Some(row) = rows.next()? {
                 let card_id = row.get_ref(0)?.as_str()?;
-                cards.push(Card {
-                    id: Uuid::parse_str(card_id)?,
-                    captured_at: row.get_ref(1)?.as_str()?.parse()?,
-                    content: serde_json::from_str(row.get_ref(2)?.as_str()?)?,
-                    annotations: annotations.remove(card_id).unwrap_or_default(),
-                    x: row.get(3)?,
-                    y: row.get(4)?,
-                });
+                cards.push(read_card(
+                    row,
+                    annotations.remove(card_id).unwrap_or_default(),
+                )?);
             }
             result.push(Space {
                 id: Uuid::parse_str(&id)?,
                 name,
                 cards,
+                last_deleted: latest_deleted(&db, &id)?,
             });
         }
         Ok(result)
@@ -266,6 +276,7 @@ impl Store {
             id,
             name,
             cards: Vec::new(),
+            last_deleted: None,
         })
     }
 
@@ -330,7 +341,8 @@ impl Store {
         let id = if let Some(id) = annotation_id {
             let previous: String = tx.query_row(
                 "SELECT annotations.body FROM annotations JOIN cards ON cards.id = annotations.card
-                 WHERE annotations.seq = ?1 AND cards.id = ?2 AND cards.space = ?3",
+                 WHERE annotations.seq = ?1 AND cards.id = ?2 AND cards.space = ?3
+                   AND cards.deleted_seq IS NULL",
                 params![id, card.to_string(), space.to_string()],
                 |row| row.get(0),
             ).optional()?.context("This annotation is no longer in the canvas.")?;
@@ -345,7 +357,7 @@ impl Store {
         } else {
             let inserted = tx.execute(
                 "INSERT INTO annotations (card, body)
-                 SELECT id, ?1 FROM cards WHERE id = ?2 AND space = ?3",
+                 SELECT id, ?1 FROM cards WHERE id = ?2 AND space = ?3 AND deleted_seq IS NULL",
                 params![text, card.to_string(), space.to_string()],
             )?;
             anyhow::ensure!(inserted == 1, "This capture is no longer in the canvas.");
@@ -358,10 +370,57 @@ impl Store {
 
     pub fn move_card(&self, space: Uuid, id: Uuid, x: f32, y: f32) -> Result<()> {
         self.db.lock().unwrap().execute(
-            "UPDATE cards SET x = ?1, y = ?2 WHERE id = ?3 AND space = ?4",
+            "UPDATE cards SET x = ?1, y = ?2 WHERE id = ?3 AND space = ?4 AND deleted_seq IS NULL",
             params![x, y, id.to_string(), space.to_string()],
         )?;
         Ok(())
+    }
+
+    pub fn delete_card(&self, space: Uuid, card: Uuid) -> Result<()> {
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction()?;
+        event(&tx, space, card, Utc::now(), "Deleted capture")?;
+        let changed = tx.execute(
+            "UPDATE cards SET deleted_seq = ?1
+             WHERE id = ?2 AND space = ?3 AND deleted_seq IS NULL",
+            params![tx.last_insert_rowid(), card.to_string(), space.to_string()],
+        )?;
+        anyhow::ensure!(changed == 1, "This capture is no longer on the canvas.");
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn restore_card(&self, space: Uuid, card: Uuid) -> Result<(Card, Option<Uuid>)> {
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction()?;
+        let space_id = space.to_string();
+        let card_id = card.to_string();
+        let changed = tx.execute(
+            "UPDATE cards SET deleted_seq = NULL
+             WHERE id = ?1 AND space = ?2 AND deleted_seq IS NOT NULL",
+            params![card_id, space_id],
+        )?;
+        anyhow::ensure!(changed == 1, "This capture is no longer deleted.");
+        let restored = {
+            let mut notes =
+                tx.prepare("SELECT seq, body FROM annotations WHERE card = ?1 ORDER BY seq")?;
+            let annotations = notes
+                .query_map([&card_id], |row| {
+                    Ok(Annotation {
+                        id: row.get(0)?,
+                        body: row.get(1)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut query =
+                tx.prepare("SELECT id, captured_at, content, x, y FROM cards WHERE id = ?1")?;
+            let mut rows = query.query([&card_id])?;
+            read_card(rows.next()?.context("Missing capture")?, annotations)?
+        };
+        event(&tx, space, card, Utc::now(), "Restored capture")?;
+        let next = latest_deleted(&tx, &space_id)?;
+        tx.commit()?;
+        Ok((restored, next))
     }
 
     pub fn timeline(&self, space: Uuid) -> Result<Vec<Event>> {
@@ -473,6 +532,29 @@ fn stamp(time: Timestamp) -> String {
     time.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
 }
 
+fn read_card(row: &rusqlite::Row<'_>, annotations: Vec<Annotation>) -> Result<Card> {
+    Ok(Card {
+        id: Uuid::parse_str(row.get_ref(0)?.as_str()?)?,
+        captured_at: row.get_ref(1)?.as_str()?.parse()?,
+        content: serde_json::from_str(row.get_ref(2)?.as_str()?)?,
+        x: row.get(3)?,
+        y: row.get(4)?,
+        annotations,
+    })
+}
+
+fn latest_deleted(db: &Connection, space: &str) -> Result<Option<Uuid>> {
+    let id: Option<String> = db
+        .query_row(
+            "SELECT id FROM cards WHERE space = ?1 AND deleted_seq IS NOT NULL
+         ORDER BY deleted_seq DESC LIMIT 1",
+            [space],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(id.map(|id| Uuid::parse_str(&id)).transpose()?)
+}
+
 fn event(db: &Connection, space: Uuid, id: Uuid, time: Timestamp, description: &str) -> Result<()> {
     db.execute(
         "INSERT INTO events (space, card, occurred_at, description) VALUES (?1, ?2, ?3, ?4)",
@@ -536,7 +618,12 @@ mod tests {
         store.save(space.id, &card)?;
         {
             let db = store.db.lock().unwrap();
-            db.execute_batch("DROP TABLE annotations; PRAGMA user_version = 1;")?;
+            db.execute_batch(
+                "DROP TABLE annotations;
+                DROP INDEX deleted_cards_by_space;
+                ALTER TABLE cards DROP COLUMN deleted_seq;
+                PRAGMA user_version = 1;",
+            )?;
             db.execute(
                 "UPDATE cards SET annotation = 'First note' WHERE id = ?1",
                 [card.id.to_string()],
@@ -563,6 +650,83 @@ mod tests {
         let timeline = store.timeline(space.id)?;
         assert_eq!(timeline[0].description, "Revised note");
         assert_eq!(timeline[1].description, "Second note");
+        Ok(())
+    }
+
+    #[test]
+    fn undoes_block_deletion_after_reopen_without_losing_attachment_or_notes() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let store = Store::open(temp.path().into())?;
+        let space = store.create("Inbox".into())?;
+        let other = store.create("Other".into())?;
+        let id = Uuid::new_v4();
+        let content = store.import(
+            id,
+            "Notes.txt".into(),
+            "text/plain".into(),
+            &mut &b"original"[..],
+        )?;
+        let Content::File { key, .. } = &content else {
+            unreachable!();
+        };
+        let attachment = store.path(key)?;
+        let first = Card {
+            id,
+            captured_at: Utc::now(),
+            content,
+            annotations: Vec::new(),
+            x: 123.,
+            y: 456.,
+        };
+        let second = Card {
+            id: Uuid::new_v4(),
+            content: Content::text("Second capture".into()),
+            ..first.clone()
+        };
+        store.save(space.id, &first)?;
+        store.save_annotation(space.id, first.id, None, "Keep this note".into())?;
+        store.save(space.id, &second)?;
+        assert!(store.delete_card(other.id, first.id).is_err());
+        assert!(store.timeline(other.id)?.is_empty());
+        store.delete_card(space.id, first.id)?;
+        store.delete_card(space.id, second.id)?;
+        assert!(store.delete_card(space.id, second.id).is_err());
+        assert!(
+            store
+                .save_annotation(space.id, first.id, None, "Too late".into())
+                .is_err()
+        );
+        drop(store);
+
+        let store = Store::open(temp.path().into())?;
+        store.recover()?;
+        let inbox = &store.load()?[0];
+        assert!(inbox.cards.is_empty());
+        assert_eq!(inbox.last_deleted, Some(second.id));
+        assert_eq!(fs::read(attachment)?, b"original");
+        let (restored, next) = store.restore_card(space.id, second.id)?;
+        assert_eq!(restored.id, second.id);
+        assert_eq!(next, Some(first.id));
+        let (restored, next) = store.restore_card(space.id, first.id)?;
+        assert_eq!(restored.id, first.id);
+        assert_eq!((restored.x, restored.y), (123., 456.));
+        assert_eq!(restored.annotations[0].body, "Keep this note");
+        assert_eq!(next, None);
+        let events = store.timeline(space.id)?;
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.description == "Deleted capture")
+                .count(),
+            2
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.description == "Restored capture")
+                .count(),
+            2
+        );
         Ok(())
     }
 

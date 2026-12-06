@@ -23,6 +23,7 @@ Set `PREFIX` to install elsewhere, or override `BINDIR` and `DATADIR` individual
 
 - Use **New text** for a note, **Paste** for a clipboard capture, or drop files onto the canvas. An image card can show a preview. **Open attachment** hands the stored copy to the system app.
 - Click a card to add and save an annotation. Drag cards to arrange them. Use **Timeline** to see captures and annotation revisions.
+- Use **Delete block** in a card's Info panel to remove it from the canvas. **Undo delete** restores the most recently deleted block in that canvas, even after restarting.
 - Use **Ctrl+N** for a text note, **Ctrl+V** for paste on the canvas, **Ctrl+Shift+V** to capture from an edit field, and **Ctrl+Enter** to save the active editor. Use **Esc** to close the detail pane, then hide the window.
 
 ## Tray and menu bar
