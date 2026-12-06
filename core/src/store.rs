@@ -444,12 +444,7 @@ impl Store {
     ) -> Result<Card> {
         let mut db = self.db.lock().unwrap();
         let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let (x, y) = tx.query_row(
-            "SELECT coalesce(min(x), ?2), coalesce(max(y) + ?3, ?2) FROM cards
-             WHERE space = ?1 AND deleted_seq IS NULL",
-            params![space.to_string(), BLOCK_GAP, BLOCK_HEIGHT + BLOCK_GAP],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )?;
+        let (x, y) = Self::append_position(&tx, space)?;
         let mut card = Card {
             id,
             captured_at,
@@ -465,6 +460,43 @@ impl Store {
         }
         tx.commit()?;
         Ok(card)
+    }
+
+    /// Appends all blocks from one clipboard entry together.
+    pub fn append_captures(
+        &self,
+        space: Uuid,
+        captured_at: Timestamp,
+        captures: Vec<(Uuid, Content)>,
+    ) -> Result<Vec<Card>> {
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (x, mut y) = Self::append_position(&tx, space)?;
+        let mut cards = Vec::with_capacity(captures.len());
+        for (id, content) in captures {
+            let card = Card {
+                id,
+                captured_at,
+                content,
+                annotations: Vec::new(),
+                x,
+                y,
+            };
+            Self::insert_card(&tx, space, &card)?;
+            cards.push(card);
+            y += BLOCK_HEIGHT + BLOCK_GAP;
+        }
+        tx.commit()?;
+        Ok(cards)
+    }
+
+    fn append_position(tx: &Connection, space: Uuid) -> Result<(f32, f32)> {
+        Ok(tx.query_row(
+            "SELECT coalesce(min(x), ?2), coalesce(max(y) + ?3, ?2) FROM cards
+             WHERE space = ?1 AND deleted_seq IS NULL",
+            params![space.to_string(), BLOCK_GAP, BLOCK_HEIGHT + BLOCK_GAP],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?)
     }
 
     /// Adds a text or link block below the existing blocks, for agents and scripts.
@@ -832,6 +864,22 @@ fn event(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn append_captures_rolls_back_all_blocks_of_a_clip() -> Result<()> {
+        let library = tempfile::tempdir()?;
+        let store = Store::open(library.path().to_owned())?;
+        let canvas = store.create("Inbox".into())?.id;
+        let duplicate = Uuid::new_v4();
+        let captures = vec![
+            (duplicate, Content::text("one".into())),
+            (duplicate, Content::text("two".into())),
+        ];
+        assert!(store.append_captures(canvas, Utc::now(), captures).is_err());
+        assert!(store.load()?[0].cards.is_empty());
+        assert!(store.timeline(canvas)?.is_empty());
+        Ok(())
+    }
+
     use super::*;
     use std::io::Cursor;
 

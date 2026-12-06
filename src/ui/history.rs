@@ -248,8 +248,14 @@ impl Workspace {
                         }
                     })
                     .await;
-                if seen.is_some() && changes.is_some() && changes != seen {
-                    let _ = this.update_in(cx, |this, window, cx| this.refresh_history(window, cx));
+                if seen.is_some()
+                    && changes.is_some()
+                    && changes != seen
+                    && !this
+                        .update_in(cx, |this, window, cx| this.refresh_history(window, cx))
+                        .unwrap_or(false)
+                {
+                    continue;
                 }
                 seen = changes.or(seen);
             }
@@ -257,50 +263,63 @@ impl Workspace {
         .detach();
     }
 
-    /// Replaces the first page in place, keeping the selection and loaded thumbnails.
-    fn refresh_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    /// Refreshes through the last loaded entry so later-page selections survive.
+    fn refresh_history(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         if self.history.busy {
-            return;
+            return false;
         }
+        self.history.busy = true;
         self.history.generation += 1;
         let generation = self.history.generation;
         let query = self.history.query.read(cx).value().to_string();
-        let selected = self
-            .history
-            .entries
-            .get(self.history.selected)
-            .map(|entry| entry.id);
+        let through = self.history.entries.last().map(|entry| entry.id);
         cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_spawn(async move {
-                    request(Command::List {
-                        query,
-                        before: None,
-                    })
+                    let mut before = None;
+                    let mut entries = Vec::new();
+                    loop {
+                        let Reply::Page {
+                            entries: page,
+                            next_before,
+                            recording,
+                        } = request(Command::List {
+                            query: query.clone(),
+                            before,
+                        })?
+                        else {
+                            anyhow::bail!("Unexpected clipboard list reply");
+                        };
+                        entries.extend(page);
+                        if through
+                            .is_none_or(|id| entries.last().is_some_and(|entry| entry.id <= id))
+                            || next_before.is_none()
+                        {
+                            return anyhow::Ok((entries, next_before, recording));
+                        }
+                        before = next_before;
+                    }
                 })
                 .await;
             let _ = this.update_in(cx, |this, window, cx| {
                 let history = &mut this.history;
-                let Ok(Reply::Page {
-                    entries,
-                    next_before,
-                    recording,
-                }) = result
-                else {
-                    return;
-                };
                 if history.generation != generation {
                     return;
                 }
-                history.selected = selected
+                history.busy = false;
+                let Ok((entries, next_before, recording)) = result else {
+                    cx.notify();
+                    return;
+                };
+                history.selected = history
+                    .entries
+                    .get(history.selected)
+                    .map(|entry| entry.id)
                     .and_then(|id| entries.iter().position(|entry| entry.id == id))
                     .unwrap_or(0);
-                history
-                    .thumbnails
-                    .retain(|id, _| entries.iter().any(|entry| entry.id == *id));
-                history
-                    .marked
-                    .retain(|id| entries.iter().any(|entry| entry.id == *id));
+                let live: HashSet<_> = entries.iter().map(|entry| entry.id).collect();
+                history.thumbnails.retain(|id, _| live.contains(id));
+                history.marked.retain(|id| live.contains(id));
                 history.entries = entries;
                 history.next = next_before;
                 history.recording = Some(recording);
@@ -309,6 +328,7 @@ impl Workspace {
             });
         })
         .detach();
+        true
     }
 
     /// Loads thumbnails for listed images one at a time, keeping those already loaded.
@@ -512,12 +532,75 @@ impl Workspace {
 
     fn add_marked_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let ids = self.chosen_history();
-        let count = ids.len();
-        for id in ids {
-            self.add_clip(id, None, window, cx);
+        if ids.is_empty() || self.clipboard_saving || self.deleting_space {
+            return;
         }
-        self.history.marked.clear();
-        self.history.message = Some((false, format!("Added {count} to {}", self.space().name)));
+        let canvas = self.space().id;
+        let name = self.space().name.clone();
+        let store = self.store.clone();
+        self.clipboard_saving = true;
+        self.reload_revision += 1;
+        self.history.message = Some((false, format!("Adding {} to {name}…", ids.len())));
+        let task = cx.background_spawn(async move {
+            let mut cards = Vec::new();
+            let mut completed = Vec::new();
+            let mut failed = 0;
+            let mut first_error = None;
+            for id in ids {
+                let result = fetch(id).and_then(|entries| {
+                    let prepared = entries
+                        .into_iter()
+                        .map(|entry| {
+                            let id = uuid::Uuid::new_v4();
+                            let content = entry.into_content(&store, id)?;
+                            anyhow::Ok((id, content))
+                        })
+                        .collect::<anyhow::Result<Vec<_>>>()?;
+                    store.append_captures(canvas, Utc::now(), prepared)
+                });
+                match result {
+                    Ok(added) => {
+                        cards.extend(added);
+                        completed.push(id);
+                    }
+                    Err(error) => {
+                        failed += 1;
+                        first_error.get_or_insert(error);
+                    }
+                }
+            }
+            (cards, completed, failed, first_error)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let (cards, completed, failed, error) = task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.clipboard_saving = false;
+                let added = cards.len();
+                let active = this.space().id == canvas;
+                if let Some(space) = this.spaces.iter_mut().find(|space| space.id == canvas)
+                    && !cards.is_empty()
+                {
+                    this.undo.record(
+                        canvas,
+                        super::undo::Change::Add(cards.iter().map(|card| card.id).collect()),
+                    );
+                    space.cards.extend(cards);
+                    if active && this.timeline.is_some() {
+                        this.load_timeline(window, cx);
+                    }
+                }
+                for id in completed {
+                    this.history.marked.remove(&id);
+                }
+                let mut message = format!("Added {added} blocks to {name}");
+                if let Some(error) = error {
+                    message.push_str(&format!(". {failed} clipboard entries failed: {error}"));
+                }
+                this.history.message = Some((failed > 0, message));
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
     }
 

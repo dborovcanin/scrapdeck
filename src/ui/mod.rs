@@ -334,6 +334,7 @@ pub struct Workspace {
     chat_open: bool,
     /// The clipboard sidebar is open. It and chat share the right edge, one at a time.
     clipboard_open: bool,
+    clipboard_saving: bool,
     #[cfg(target_os = "linux")]
     history: history::HistoryView,
     search: search::SearchView,
@@ -476,6 +477,7 @@ impl Workspace {
             chat,
             chat_open: false,
             clipboard_open: false,
+            clipboard_saving: false,
             #[cfg(target_os = "linux")]
             history: history::HistoryView::new(window, cx),
             search: search::SearchView::new(window, cx),
@@ -568,6 +570,7 @@ impl Workspace {
 
     fn ready_reload_revision(&self) -> Option<(u64, u64)> {
         (self.pending.is_empty()
+            && !self.clipboard_saving
             && !self.saving_annotation
             && !self.changing_deletion
             && !self.creating
@@ -643,6 +646,7 @@ impl Workspace {
             return false;
         }
         if self.pending.is_empty()
+            && !self.clipboard_saving
             && !self.saving_annotation
             && !self.changing_deletion
             && !self.creating
@@ -895,6 +899,7 @@ impl Workspace {
 
     fn delete_space(&mut self, id: Uuid, window: &Window, cx: &mut Context<Self>) {
         if self.deleting_space
+            || self.clipboard_saving
             || self.chat.read(cx).is_running()
             || self.creating
             || self.saving_annotation
