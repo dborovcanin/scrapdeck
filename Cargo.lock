@@ -5646,6 +5646,7 @@ dependencies = [
  "gpui-pre",
  "gpui-pre-platform",
  "image",
+ "libc",
  "open",
  "scrapdeck-capture",
  "scrapdeck-core",

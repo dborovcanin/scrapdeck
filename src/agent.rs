@@ -87,6 +87,9 @@ impl Provider {
     ) -> Result<Command> {
         let mut command = Command::new(executable);
         command.current_dir(work).stderr(Stdio::null());
+        // A group lets cancel stop the helpers these clients start, such as MCP servers.
+        #[cfg(unix)]
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
         match self {
             Self::Codex => {
                 command
@@ -307,16 +310,14 @@ pub fn run_provider(
             None
         };
         if let Some(reason) = reason {
-            let _ = child.kill();
-            let _ = child.wait();
+            stop(&mut child);
             bail!("{reason}");
         }
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) => std::thread::sleep(Duration::from_millis(60)),
             Err(error) => {
-                let _ = child.kill();
-                let _ = child.wait();
+                stop(&mut child);
                 return Err(error.into());
             }
         }
@@ -331,6 +332,16 @@ pub fn run_provider(
         "The response exceeded the size limit."
     );
     provider.answer(fs::read_to_string(answer_path)?)
+}
+
+fn stop(child: &mut std::process::Child) {
+    #[cfg(unix)]
+    if let Ok(group) = i32::try_from(child.id()) {
+        // SAFETY: kill only sends a signal to the process group started for this child.
+        unsafe { libc::kill(-group, libc::SIGKILL) };
+    }
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 pub struct Scope {
@@ -478,5 +489,33 @@ mod tests {
             .answer(r#"{"type":"error","error":{"message":"Free usage limit reached."}}"#.into());
         assert!(error.is_err_and(|error| error.to_string().contains("Free usage limit")));
         Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stopping_a_request_also_stops_its_helpers() -> anyhow::Result<()> {
+        use std::os::unix::process::CommandExt as _;
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "sleep 30 & echo $!; wait"])
+            .stdout(std::process::Stdio::piped())
+            .process_group(0)
+            .spawn()?;
+        let mut line = String::new();
+        std::io::BufRead::read_line(
+            &mut std::io::BufReader::new(child.stdout.take().unwrap()),
+            &mut line,
+        )?;
+        let helper = std::path::PathBuf::from(format!("/proc/{}", line.trim()));
+        assert!(helper.exists());
+        super::stop(&mut child);
+        for _ in 0..100 {
+            let zombie = std::fs::read_to_string(helper.join("stat"))
+                .map_or(true, |stat| stat.contains(") Z "));
+            if zombie {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        anyhow::bail!("The helper process kept running")
     }
 }
