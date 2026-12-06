@@ -9,6 +9,8 @@ mod icons;
 mod history;
 #[cfg(target_os = "linux")]
 pub mod picker;
+#[cfg(target_os = "linux")]
+pub use history::add_to_canvas;
 mod search;
 mod selection;
 mod undo;
@@ -135,6 +137,22 @@ enum Capture {
     Text(String),
     File(PathBuf),
     Image(Image),
+}
+
+impl Capture {
+    /// Copies any file or image into the library and returns the block's content.
+    fn into_content(self, store: &Store, id: Uuid) -> anyhow::Result<Content> {
+        Ok(match self {
+            Self::Text(text) => Content::text(text),
+            Self::File(path) => store.copy_file(id, &path)?,
+            Self::Image(image) => store.import(
+                id,
+                format!("Clipboard.{}", image.format.extension()),
+                image.format.mime_type().into(),
+                &mut &image.bytes[..],
+            )?,
+        })
+    }
 }
 
 enum Deletion {
@@ -1383,16 +1401,7 @@ impl Workspace {
         cx.background_spawn(async move {
             for (id, position, entry) in batch {
                 let result = (|| {
-                    let content = match entry {
-                        Capture::Text(text) => Content::text(text),
-                        Capture::File(path) => store.copy_file(id, &path)?,
-                        Capture::Image(image) => store.import(
-                            id,
-                            format!("Clipboard.{}", image.format.extension()),
-                            image.format.mime_type().into(),
-                            &mut &image.bytes[..],
-                        )?,
-                    };
+                    let content = entry.into_content(&store, id)?;
                     let card = Card {
                         id,
                         captured_at: at,

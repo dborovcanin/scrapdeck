@@ -13,8 +13,9 @@ use gpui_component::{
 use scrapdeck_capture::{Command, Entry, Kind, Reply, exchange, request};
 use std::{rc::Rc, sync::Arc, time::Duration};
 
-/// Adds a clipboard entry to the open canvas.
-pub type SaveEntry = Rc<dyn Fn(i64, &mut App)>;
+/// Adds a clipboard entry to the last open canvas. With `open` set, it also shows that
+/// canvas; otherwise the task resolves to the canvas's name.
+pub type SaveEntry = Rc<dyn Fn(i64, bool, &mut App) -> Task<anyhow::Result<String>>>;
 
 enum Preview {
     Text(SharedString),
@@ -30,6 +31,8 @@ pub struct Picker {
     preview: Option<(i64, Preview)>,
     preview_generation: u64,
     message: Option<String>,
+    /// Confirms an entry added to a canvas while the picker stays open.
+    notice: Option<String>,
     scroll: ScrollHandle,
     save: SaveEntry,
 }
@@ -87,6 +90,7 @@ impl Picker {
             preview: None,
             preview_generation: 0,
             message: None,
+            notice: None,
             scroll: ScrollHandle::new(),
             save,
         };
@@ -215,12 +219,34 @@ impl Picker {
         cx.notify();
     }
 
-    fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(id) = self.entries.get(self.selected).map(|entry| entry.id) {
-            let save = self.save.clone();
+    fn save(&mut self, open: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.entries.get(self.selected).map(|entry| entry.id) else {
+            return;
+        };
+        let save = self.save.clone();
+        if open {
             window.remove_window();
-            cx.defer(move |cx| save(id, cx));
+            cx.defer(move |cx| save(id, true, cx).detach());
+            return;
         }
+        let task = save(id, false, cx);
+        self.message = None;
+        self.notice = Some("Adding…".into());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(name) => this.notice = Some(format!("Added to {name}")),
+                    Err(error) => {
+                        this.notice = None;
+                        this.message = Some(format!("{error:#}"));
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -234,7 +260,7 @@ impl Picker {
             ("down", false, false) | ("n", true, false) => self.select(next, window, cx),
             ("up", false, false) | ("p", true, false) => self.select(previous, window, cx),
             ("backspace", true, false) => self.delete(window, cx),
-            ("s", true, false) => self.save(window, cx),
+            ("s", true, false) => self.save(keys.modifiers.shift, window, cx),
             (digit, false, true) if digit.len() == 1 && ("1"..="9").contains(&digit) => {
                 let index = digit.parse::<usize>().unwrap_or(1) - 1;
                 if index < self.entries.len() {
@@ -330,12 +356,23 @@ impl Render for Picker {
                 .into_any_element(),
             None => div().into_any_element(),
         };
-        let key = |key: &'static str, label: &'static str| {
+        // Each key of a shortcut is drawn as its own keycap.
+        let key = |keys: &[&'static str], label: &'static str| {
             div()
                 .flex()
+                .items_center()
                 .gap_1()
-                .child(div().text_color(colors.foreground).child(key))
-                .child(label)
+                .children(keys.iter().map(|key| {
+                    div()
+                        .px_1()
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(colors.border)
+                        .bg(colors.secondary)
+                        .text_color(colors.foreground)
+                        .child(*key)
+                }))
+                .child(div().ml_0p5().child(label))
         };
         let panel = div()
             .size_full()
@@ -352,22 +389,25 @@ impl Render for Picker {
             .child(
                 div()
                     .flex()
+                    .items_center()
                     .gap_4()
                     .px_1()
                     .text_xs()
                     .text_color(colors.muted_foreground)
-                    .child(key("Enter", "copy"))
-                    .child(key("Ctrl+S", "add to canvas"))
-                    .child(key("Ctrl+⌫", "delete"))
-                    .child(key("Alt+1–9", "pick"))
-                    .when_some(self.message.clone(), |hints, message| {
-                        hints.child(
-                            div()
-                                .ml_auto()
-                                .text_color(colors.danger)
-                                .truncate()
-                                .child(message),
-                        )
+                    .child(key(&["Enter"], "copy"))
+                    .child(key(&["Alt", "1–9"], "pick"))
+                    .child(key(&["Ctrl", "S"], "add to canvas"))
+                    .child(key(&["Ctrl", "Shift", "S"], "add and open"))
+                    .child(key(&["Ctrl", "Backspace"], "delete"))
+                    .map(|hints| {
+                        let status = match (&self.message, &self.notice) {
+                            (Some(message), _) => Some((message.clone(), colors.danger)),
+                            (None, Some(notice)) => Some((notice.clone(), colors.success)),
+                            (None, None) => None,
+                        };
+                        hints.when_some(status, |hints, (status, color)| {
+                            hints.child(div().ml_auto().text_color(color).truncate().child(status))
+                        })
                     }),
             )
             .child(

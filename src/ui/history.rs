@@ -1,4 +1,5 @@
 use super::{Capture, IconName, Workspace, button, clipboard_text, icon_button};
+use crate::store::{Card, Store};
 use chrono::{DateTime, Local, Utc};
 use gpui::prelude::*;
 use gpui::*;
@@ -54,6 +55,50 @@ impl HistoryView {
             scroll: ScrollHandle::new(),
         }
     }
+}
+
+/// Reads a clipboard entry from the capture service as blocks to add.
+fn fetch(id: i64) -> anyhow::Result<Vec<Capture>> {
+    match exchange(Command::Get { id }, &[])? {
+        (Reply::Text { text }, _) => Ok(clipboard_text(text)),
+        (Reply::Png { .. }, bytes) => Ok(vec![Capture::Image(Image::from_bytes(
+            ImageFormat::Png,
+            bytes,
+        ))]),
+        _ => anyhow::bail!("Unexpected response from clipboard service"),
+    }
+}
+
+/// Adds a clipboard entry below the blocks of the last open canvas, without a window,
+/// and returns that canvas's name.
+pub fn add_to_canvas(store: &Store, id: i64) -> anyhow::Result<String> {
+    append(store, fetch(id)?)
+}
+
+fn append(store: &Store, entries: Vec<Capture>) -> anyhow::Result<String> {
+    let mut spaces = store.load()?;
+    if spaces.is_empty() {
+        spaces.push(store.create("Inbox".into())?);
+    }
+    let active = store.active()?;
+    let space = spaces
+        .iter()
+        .find(|space| Some(space.id) == active)
+        .unwrap_or(&spaces[0]);
+    for entry in entries {
+        let id = uuid::Uuid::new_v4();
+        let (x, y) = store.append_position(space.id)?;
+        let card = Card {
+            id,
+            captured_at: Utc::now(),
+            content: entry.into_content(store, id)?,
+            annotations: Vec::new(),
+            x,
+            y,
+        };
+        store.save(space.id, &card)?;
+    }
+    Ok(space.name.clone())
 }
 
 impl Workspace {
@@ -353,16 +398,7 @@ impl Workspace {
         cx: &mut Context<Self>,
     ) {
         let space = self.space().id;
-        let task = cx.background_spawn(async move {
-            match exchange(Command::Get { id }, &[])? {
-                (Reply::Text { text }, _) => Ok(clipboard_text(text)),
-                (Reply::Png { .. }, bytes) => Ok(vec![Capture::Image(Image::from_bytes(
-                    ImageFormat::Png,
-                    bytes,
-                ))]),
-                _ => anyhow::bail!("Unexpected response from clipboard service"),
-            }
-        });
+        let task = cx.background_spawn(async move { fetch(id) });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |this, window, cx| {
@@ -725,4 +761,31 @@ fn start_capture_service() -> anyhow::Result<()> {
         .context("Could not start scrapdeck-capture. Install it with make install-capture")?;
     std::thread::spawn(move || child.wait());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Capture, Store, append};
+
+    #[test]
+    fn picker_adds_below_the_last_open_canvas() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = Store::open(root.path().into())?;
+        assert_eq!(
+            append(&store, vec![Capture::Text("first".into())])?,
+            "Inbox"
+        );
+        let notes = store.create("Notes".into())?;
+        store.select(notes.id)?;
+        append(&store, vec![Capture::Text("one".into())])?;
+        assert_eq!(append(&store, vec![Capture::Text("two".into())])?, "Notes");
+        let spaces = store.load()?;
+        let notes = spaces.iter().find(|space| space.id == notes.id).unwrap();
+        let [one, two] = &notes.cards[..] else {
+            panic!("expected two blocks, got {}", notes.cards.len());
+        };
+        assert_eq!((one.content.label(), two.content.label()), ("one", "two"));
+        assert!(two.y > one.y);
+        Ok(())
+    }
 }
