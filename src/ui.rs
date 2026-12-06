@@ -65,6 +65,8 @@ struct MoveCard {
 struct DragPreview {
     face: Option<(Card, Option<PathBuf>)>,
     selected: bool,
+    scroll: ScrollHandle,
+    offset: Point<Pixels>,
     source: Rc<Cell<Option<Uuid>>>,
     id: Uuid,
 }
@@ -78,12 +80,45 @@ impl Drop for DragPreview {
 }
 
 impl Render for DragPreview {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        match &self.face {
-            Some((card, preview)) => card_face(card, preview.clone(), self.selected, cx),
-            None => div(),
-        }
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let bounds = self.scroll.bounds();
+        let natural = window.mouse_position() - self.offset;
+        let viewport = bounds.origin - natural;
+        let position = clamp_drag(natural, bounds, size(px(WIDTH), px(HEIGHT))) - bounds.origin;
+        div().relative().child(
+            div()
+                .absolute()
+                .left(viewport.x)
+                .top(viewport.y)
+                .w(bounds.size.width)
+                .h(bounds.size.height)
+                .overflow_hidden()
+                .when_some(self.face.as_ref(), |clip, (card, preview)| {
+                    clip.child(
+                        card_face(card, preview.clone(), self.selected, cx)
+                            .absolute()
+                            .left(position.x)
+                            .top(position.y),
+                    )
+                }),
+        )
     }
+}
+
+fn clamp_drag(
+    position: Point<Pixels>,
+    bounds: Bounds<Pixels>,
+    card: Size<Pixels>,
+) -> Point<Pixels> {
+    let max = bounds.origin
+        + point(
+            (bounds.size.width - card.width).max(px(0.)),
+            (bounds.size.height - card.height).max(px(0.)),
+        );
+    point(
+        position.x.max(bounds.origin.x).min(max.x),
+        position.y.max(bounds.origin.y).min(max.y),
+    )
 }
 
 pub struct Workspace {
@@ -778,6 +813,33 @@ impl Workspace {
         )
     }
 
+    fn finish_drag(&mut self, moving: &MoveCard, window: &Window, cx: &mut Context<Self>) {
+        if self.space().id != moving.space || self.timeline.is_some() {
+            return;
+        }
+        let position = clamp_drag(
+            window.mouse_position() - moving.offset.get(),
+            self.scroll.bounds(),
+            size(px(WIDTH), px(HEIGHT)),
+        ) - self.origin.get();
+        let x = f32::from(position.x).clamp(0., 250_000.);
+        let y = f32::from(position.y).clamp(0., 250_000.);
+        match self.store.move_card(moving.space, moving.id, x, y) {
+            Ok(()) => {
+                if let Some(card) = self.spaces[self.active]
+                    .cards
+                    .iter_mut()
+                    .find(|card| card.id == moving.id)
+                {
+                    card.x = x;
+                    card.y = y;
+                }
+                cx.notify();
+            }
+            Err(error) => self.report(true, format!("{error:#}"), cx),
+        }
+    }
+
     fn open(&mut self, id: Uuid, cx: &mut Context<Self>) {
         let Some(card) = self.space().cards.iter().find(|card| card.id == id) else {
             return;
@@ -887,29 +949,6 @@ impl Workspace {
                             cx,
                         );
                     }))
-                    .on_drop(cx.listener(|this, moving: &MoveCard, window, cx| {
-                        if this.space().id != moving.space {
-                            return;
-                        }
-                        let point = this.drop_point(window, moving.offset.get());
-                        let x = f32::from(point.x);
-                        let y = f32::from(point.y);
-                        match this.store.move_card(moving.space, moving.id, x, y) {
-                            Ok(()) => {
-                                let index = this.active;
-                                if let Some(card) = this.spaces[index]
-                                    .cards
-                                    .iter_mut()
-                                    .find(|card| card.id == moving.id)
-                                {
-                                    card.x = x;
-                                    card.y = y;
-                                }
-                                cx.notify();
-                            }
-                            Err(error) => this.report(true, format!("{error:#}"), cx),
-                        }
-                    }))
                     .child(
                         div()
                             .relative()
@@ -969,6 +1008,7 @@ impl Workspace {
         let space = self.space().id;
         let workspace = cx.weak_entity();
         let source = self.dragged_card.clone();
+        let scroll = self.scroll.clone();
         card_face(card, self.preview_path(card), selected, cx)
             .id(SharedString::from(id.to_string()))
             .absolute()
@@ -1003,6 +1043,8 @@ impl Workspace {
                     cx.new(|_| DragPreview {
                         face,
                         selected,
+                        scroll: scroll.clone(),
+                        offset,
                         source: source.clone(),
                         id,
                     })
@@ -1289,6 +1331,10 @@ impl Render for Workspace {
         let count = self.space().cards.len();
         let timeline = self.timeline.is_some();
         div()
+            .id("workspace")
+            .on_drop(cx.listener(|this, moving: &MoveCard, window, cx| {
+                this.finish_drag(moving, window, cx);
+            }))
             .key_context("Scrapdeck")
             .size_full()
             .flex()
@@ -1632,6 +1678,20 @@ mod tests {
     use chrono::Utc;
     use gpui::{AppContext, QuitMode, WindowOptions};
     use std::{cell::RefCell, rc::Rc, time::Duration};
+
+    #[test]
+    fn drag_stays_inside_canvas_bounds_even_when_the_card_is_wider() {
+        use gpui::{Bounds, point, px, size};
+        let bounds = Bounds::new(point(px(180.), px(60.)), size(px(500.), px(300.)));
+        assert_eq!(
+            super::clamp_drag(point(px(10.), px(500.)), bounds, size(px(214.), px(166.))),
+            point(px(180.), px(194.)),
+        );
+        assert_eq!(
+            super::clamp_drag(point(px(900.), px(10.)), bounds, size(px(520.), px(166.))),
+            bounds.origin,
+        );
+    }
 
     #[test]
     fn capture_and_annotate_through_the_headless_window() -> anyhow::Result<()> {
