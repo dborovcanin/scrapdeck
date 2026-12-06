@@ -164,8 +164,26 @@ impl Picker {
                 }
                 cx.notify();
             });
+            // Keep loading while the list is too short to reach its end by scrolling.
+            cx.background_executor()
+                .timer(super::history::LAYOUT_DELAY)
+                .await;
+            let _ = this.update_in(cx, |this, window, cx| this.load_more(window, cx));
         })
         .detach();
+    }
+
+    /// Loads the next page when the list is scrolled near its end, or too short to scroll.
+    fn load_more(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if super::history::near_end(&self.scroll)
+            && let Some(before) = self.next.take()
+        {
+            self.load(Some(before), window, cx);
+        }
+    }
+
+    fn scrolled(&mut self, _: &ScrollEvent, window: &mut Window, cx: &mut Context<Self>) {
+        self.load_more(window, cx);
     }
 
     /// Loads the selected entry's full text or image after a short pause, so holding an arrow
@@ -478,6 +496,7 @@ impl Render for Picker {
                                     .pr_3()
                                     .overflow_y_scroll()
                                     .track_scroll(&self.scroll)
+                                    .on_scroll(cx.listener(Self::scrolled))
                                     .flex()
                                     .flex_col()
                                     .gap_0p5()

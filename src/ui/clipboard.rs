@@ -178,6 +178,10 @@ impl Workspace {
                     .id("clipboard-items")
                     .flex_1()
                     .min_h_0()
+                    .track_scroll(&history.scroll)
+                    .on_scroll(
+                        cx.listener(|this, _, window, cx| this.load_more_history(window, cx)),
+                    )
                     .overflow_y_scroll()
                     .px_2()
                     .pb_2()
@@ -215,16 +219,7 @@ impl Workspace {
                             )
                         })
                     })
-                    .children(rows)
-                    .when_some(history.next.filter(|_| !history.busy), |list, before| {
-                        list.child(
-                            super::button(cx, "more-clips", "Load more", false).on_click(
-                                cx.listener(move |this, _, window, cx| {
-                                    this.load_history(Some(before), Duration::ZERO, window, cx)
-                                }),
-                            ),
-                        )
-                    }),
+                    .children(rows),
             )
             .child(
                 div()

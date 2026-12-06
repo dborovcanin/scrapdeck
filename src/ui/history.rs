@@ -30,7 +30,7 @@ pub(super) struct HistoryView {
     changing: bool,
     clear_confirmation: bool,
     pub(super) message: Option<(bool, String)>,
-    scroll: ScrollHandle,
+    pub(super) scroll: ScrollHandle,
     /// Entries chosen with Space or Ctrl+click for a bulk action.
     marked: HashSet<i64>,
     /// Holds the keyboard while moving through the list, so Space marks instead of typing.
@@ -67,6 +67,17 @@ impl HistoryView {
         }
     }
 }
+
+/// Whether a list is scrolled close enough to its end to load the next page: within one and a
+/// half list heights, so the page arrives before the end comes into view. A list too short to
+/// scroll counts as at its end.
+pub(super) fn near_end(scroll: &ScrollHandle) -> bool {
+    let ahead = (scroll.bounds().size.height * 1.5).max(px(600.));
+    -scroll.offset().y >= scroll.max_offset().y - ahead
+}
+
+/// How long after a page arrives its rows have been laid out, so [`near_end`] measures them.
+pub(super) const LAYOUT_DELAY: Duration = Duration::from_millis(100);
 
 /// Reads a clipboard entry from the capture service as blocks to add.
 fn fetch(id: i64) -> anyhow::Result<Vec<Capture>> {
@@ -201,9 +212,23 @@ impl Workspace {
                 this.load_thumbnails(window, cx);
                 cx.notify();
             });
+            // Keep loading while the list is too short to reach its end by scrolling.
+            cx.background_executor().timer(LAYOUT_DELAY).await;
+            let _ = this.update_in(cx, |this, window, cx| this.load_more_history(window, cx));
         })
         .detach();
         cx.notify();
+    }
+
+    /// Loads the next page when History or the clipboard sidebar is scrolled near its end.
+    pub(super) fn load_more_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let history = &self.history;
+        if (history.open || self.clipboard_open)
+            && let Some(before) = history.next.filter(|_| !history.busy)
+            && near_end(&history.scroll)
+        {
+            self.load_history(Some(before), Duration::ZERO, window, cx);
+        }
     }
 
     /// Reloads the list when something is copied or removed while History or the clipboard
@@ -782,6 +807,9 @@ impl Workspace {
                     .id("history-results")
                     .track_focus(&history.list_focus)
                     .track_scroll(&history.scroll)
+                    .on_scroll(
+                        cx.listener(|this, _, window, cx| this.load_more_history(window, cx)),
+                    )
                     .overflow_y_scroll()
                     .min_h_0()
                     .flex_1()
@@ -921,16 +949,7 @@ impl Workspace {
                                         this.change_history(Command::Delete { id }, window, cx)
                                     })),
                             )
-                    }))
-                    .when_some(history.next.filter(|_| !history.busy), |list, before| {
-                        list.child(
-                            button(cx, "load-more-history", "Load more", false).on_click(
-                                cx.listener(move |this, _, window, cx| {
-                                    this.load_history(Some(before), Duration::ZERO, window, cx)
-                                }),
-                            ),
-                        )
-                    }),
+                    })),
             )
             .child(
                 div()
