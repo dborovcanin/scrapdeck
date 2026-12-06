@@ -69,13 +69,16 @@ impl History {
         let mut query_rows = self.db.prepare_cached(
             "SELECT id, captured_at, substr(coalesce(file_label, text), 1, ?3), kind
              FROM history WHERE (?1 IS NULL OR id < ?1)
-               AND (?2 = '' OR instr(folded, ?2) > 0)
+               AND NOT EXISTS (SELECT 1 FROM json_each(?2) WHERE instr(folded, value) = 0)
              ORDER BY id DESC LIMIT ?4",
         )?;
         let entries = query_rows.query_map(
             params![
                 before,
-                query.trim().to_lowercase(),
+                // Every word must appear, in any order.
+                serde_json::to_string(
+                    &query.to_lowercase().split_whitespace().collect::<Vec<_>>()
+                )?,
                 (PREVIEW_CHARS + 1) as i64,
                 (PAGE_SIZE + 1) as i64
             ],
@@ -394,6 +397,14 @@ mod tests {
             [2, 1]
         );
         assert_eq!(next_before, None);
+        let Reply::Page { entries, .. } = history.list("  1 CAFÉ  ", None)? else {
+            bail!("Expected a page for words in any order");
+        };
+        assert!(entries.iter().any(|entry| entry.id == 2));
+        let Reply::Page { entries, .. } = history.list("café missing", None)? else {
+            bail!("Expected an empty page");
+        };
+        assert!(entries.is_empty());
         history.handle(Request {
             version: VERSION,
             command: Command::Clear,
