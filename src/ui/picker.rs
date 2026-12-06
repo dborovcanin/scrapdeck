@@ -48,6 +48,8 @@ pub struct Picker {
     notice: Option<String>,
     scroll: ScrollHandle,
     save: SaveEntry,
+    /// Catches the delete keys before the search field's own bindings take them.
+    _delete_keys: Subscription,
 }
 
 /// Opens the picker, or closes it when it is already open.
@@ -109,6 +111,25 @@ impl Picker {
             }
         })
         .detach();
+        let picker = cx.weak_entity();
+        let handle = window.window_handle();
+        let delete_keys = cx.intercept_keystrokes(move |event, window, cx| {
+            let keys = &event.keystroke;
+            let control = keys.modifiers.control || keys.modifiers.platform;
+            let delete = match keys.key.as_str() {
+                "delete" => !keys.modifiers.modified(),
+                "backspace" => control && !keys.modifiers.alt && !keys.modifiers.shift,
+                _ => false,
+            };
+            if delete
+                && window.window_handle() == handle
+                && picker
+                    .update(cx, |picker, cx| picker.delete(window, cx))
+                    .is_ok()
+            {
+                cx.stop_propagation();
+            }
+        });
         let mut picker = Self {
             query,
             entries: Vec::new(),
@@ -121,6 +142,7 @@ impl Picker {
             notice: None,
             scroll: ScrollHandle::new(),
             save,
+            _delete_keys: delete_keys,
         };
         picker.load(None, window, cx);
         picker
@@ -313,7 +335,6 @@ impl Picker {
             ("enter", false, false) => self.copy(window, cx),
             ("down", false, false) | ("n", true, false) => self.select(next, window, cx),
             ("up", false, false) | ("p", true, false) => self.select(previous, window, cx),
-            ("backspace", true, false) => self.delete(window, cx),
             ("s", true, false) => self.save(keys.modifiers.shift, window, cx),
             (digit, false, true) if digit.len() == 1 && ("1"..="9").contains(&digit) => {
                 let index = digit.parse::<usize>().unwrap_or(1) - 1;
@@ -450,7 +471,7 @@ impl Render for Picker {
                     .text_color(colors.muted_foreground)
                     .child(key(&["Enter"], "copy"))
                     .child(key(&["Ctrl", "S"], "add to canvas"))
-                    .child(key(&["Ctrl", "Backspace"], "delete"))
+                    .child(key(&["Del"], "delete"))
                     .child(div().flex_1())
                     .map(|hints| {
                         let status = match (&self.message, &self.notice) {
