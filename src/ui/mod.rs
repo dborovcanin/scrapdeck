@@ -11,6 +11,7 @@ mod history;
 pub mod picker;
 #[cfg(target_os = "linux")]
 pub use history::add_to_canvas;
+pub mod reminder;
 mod search;
 mod selection;
 mod undo;
@@ -354,6 +355,9 @@ pub struct Workspace {
     selected: Vec<Uuid>,
     /// Links chosen by clicking their line, as (source, target).
     selected_links: Vec<(Uuid, Uuid)>,
+    /// Pending reminders by block, on every canvas.
+    reminders: HashMap<Uuid, Timestamp>,
+    reminder_edit: Option<reminder::ReminderEditor>,
     selection_box: Option<selection::SelectionBox>,
     /// How far the selection has moved during a drag, in canvas units.
     group_shift: Option<Point<Pixels>>,
@@ -470,6 +474,18 @@ impl Workspace {
             |this, _, request: &chat::SaveAnswer, window, cx| this.save_answer(request, window, cx),
         )
         .detach();
+        let reader = store.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let loaded = cx.background_spawn(async move { reader.reminders() }).await;
+            let _ = this.update(cx, |this, cx| match loaded {
+                Ok(reminders) => {
+                    this.reminders = reminders;
+                    cx.notify();
+                }
+                Err(error) => this.report(true, format!("Reminders: {error:#}"), cx),
+            });
+        })
+        .detach();
         Self {
             writer: writer::Writer::new(store.clone(), window, cx),
             reload_revision: 0,
@@ -508,6 +524,8 @@ impl Workspace {
             undo: undo::UndoHistory::default(),
             selected: Vec::new(),
             selected_links: Vec::new(),
+            reminders: HashMap::new(),
+            reminder_edit: None,
             selection_box: None,
             group_shift: None,
             pending: Vec::new(),
@@ -557,7 +575,9 @@ impl Workspace {
                 };
                 let store = store.clone();
                 let result: anyhow::Result<_> = cx
-                    .background_spawn(async move { Ok((store.load()?, store.favorites()?)) })
+                    .background_spawn(async move {
+                        Ok((store.load()?, store.favorites()?, store.reminders()?))
+                    })
                     .await;
                 let applied = this.update_in(cx, |this, window, cx| {
                     if this.ready_reload_revision() != Some(revision) {
@@ -565,8 +585,9 @@ impl Workspace {
                     }
                     this.reloading = false;
                     match result {
-                        Ok((spaces, favorites)) if !spaces.is_empty() => {
+                        Ok((spaces, favorites, reminders)) if !spaces.is_empty() => {
                             this.favorites = favorites;
+                            this.reminders = reminders;
                             this.replace_spaces(spaces, window, cx);
                         }
                         Ok(_) => {}
@@ -2153,6 +2174,10 @@ impl Workspace {
             .on_drop(cx.listener(move |this, link: &ConnectBlock, window, cx| {
                 this.connect_block(link, id, window, cx);
             }))
+            .when_some(
+                self.reminders.get(&id).copied().filter(|_| zoom >= 0.2),
+                |tile, due| tile.child(reminder::badge(due, zoom, cx)),
+            )
             .when(self.is_favorite(id) && zoom >= 0.2, |tile| {
                 tile.child(
                     div()
@@ -2271,6 +2296,10 @@ impl Workspace {
                     !view.changing_deletion && !view.saving_annotation && !view.deleting_space
                 });
                 let star = link_workspace.clone();
+                let (remind, unremind) = (link_workspace.clone(), link_workspace.clone());
+                let reminded = link_workspace
+                    .upgrade()
+                    .is_some_and(|view| view.read(cx).reminders.contains_key(&id));
                 let favorite = link_workspace
                     .upgrade()
                     .is_some_and(|view| view.read(cx).is_favorite(id));
@@ -2284,6 +2313,23 @@ impl Workspace {
                         let _ = star.update(cx, |this, cx| this.toggle_favorite(id, cx));
                     }),
                 )
+                .item(
+                    PopupMenuItem::new(if reminded {
+                        "Change reminder…"
+                    } else {
+                        "Remind me…"
+                    })
+                    .on_click(move |_, _, cx| {
+                        let _ = remind.update(cx, |this, cx| this.edit_reminder(id, cx));
+                    }),
+                )
+                .when(reminded, |menu| {
+                    menu.item(
+                        PopupMenuItem::new("Cancel reminder").on_click(move |_, _, cx| {
+                            let _ = unremind.update(cx, |this, cx| this.cancel_reminder(id, cx));
+                        }),
+                    )
+                })
                 .item(
                     PopupMenuItem::new("Link to block").on_click(move |_, window, cx| {
                         let _ = link.update(cx, |this, cx| this.start_link(id, window, cx));
@@ -2845,7 +2891,9 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &Undo, window, cx| this.undo_step(false, window, cx)))
             .on_action(cx.listener(|this, _: &Redo, window, cx| this.undo_step(true, window, cx)))
             .on_action(cx.listener(|this, _: &Dismiss, window, cx| {
-                if this.chat_open && this.chat.read(cx).is_running() {
+                if this.reminder_edit.take().is_some() {
+                    cx.notify();
+                } else if this.chat_open && this.chat.read(cx).is_running() {
                     this.chat.update(cx, |chat, cx| chat.cancel(cx));
                 } else if this.link_edit.is_some() {
                     this.cancel_link_edit(window, cx);
@@ -3187,6 +3235,7 @@ impl Render for Workspace {
                     ),
             )
             .when(self.search.open, |root| root.child(self.render_search(cx)))
+            .children(self.render_reminder_editor(cx))
             .into_any_element()
     }
 }

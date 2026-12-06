@@ -1,5 +1,7 @@
 mod agent;
 mod config;
+#[cfg(target_os = "linux")]
+mod reminders;
 mod theme;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 mod tray;
@@ -141,6 +143,11 @@ fn run() -> Result<()> {
             .detach();
         }
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        // Reminders arrive while Scrapdeck stays running, not from a picker started on its own.
+        #[cfg(target_os = "linux")]
+        if graphical(cx) && (service || view != Signal::Pick) {
+            reminders::start(store.clone(), cx);
+        }
         // A picker started on its own exits when it closes, so it needs no tray icon.
         if graphical(cx) && (service || view != Signal::Pick) {
             match tray::start(cx) {
