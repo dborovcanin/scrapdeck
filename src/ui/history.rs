@@ -9,7 +9,7 @@ use gpui_component::{
     select::{Select, SelectState},
 };
 use scrapdeck_capture::{Command, Entry, Kind, Reply, exchange, request};
-use std::{sync::Arc, time::Duration};
+use std::{collections::HashMap, sync::Arc, time::Duration};
 use uuid::Uuid;
 
 #[derive(Clone)]
@@ -34,7 +34,8 @@ pub(super) struct HistoryView {
     query: Entity<InputState>,
     entries: Vec<Entry>,
     selected: usize,
-    thumbnail: Option<(i64, Arc<Image>)>,
+    /// Image thumbnails by entry ID. `None` marks one the service could not provide.
+    thumbnails: HashMap<i64, Option<Arc<Image>>>,
     thumbnail_generation: u64,
     destination: Entity<SelectState<Vec<Destination>>>,
     next: Option<i64>,
@@ -62,7 +63,7 @@ impl HistoryView {
             query,
             entries: Vec::new(),
             selected: 0,
-            thumbnail: None,
+            thumbnails: HashMap::new(),
             thumbnail_generation: 0,
             destination: cx
                 .new(|cx| SelectState::new(Vec::new(), None, window, cx).searchable(true)),
@@ -107,7 +108,7 @@ impl Workspace {
         self.history.open = false;
         self.history.generation += 1;
         self.history.entries.clear();
-        self.history.thumbnail = None;
+        self.history.thumbnails.clear();
         self.history.thumbnail_generation += 1;
         self.history.clear_confirmation = false;
         self.focus.focus(window, cx);
@@ -128,7 +129,6 @@ impl Workspace {
             self.history.next = None;
             self.history.entries.clear();
             self.history.selected = 0;
-            self.history.thumbnail = None;
             self.history.thumbnail_generation += 1;
             self.history.scroll.set_offset(point(px(0.), px(0.)));
         }
@@ -175,9 +175,7 @@ impl Workspace {
                         history.message = Some((true, error.to_string()));
                     }
                 }
-                if before.is_none() {
-                    this.load_thumbnail(window, cx);
-                }
+                this.load_thumbnails(window, cx);
                 cx.notify();
             });
         })
@@ -185,32 +183,43 @@ impl Workspace {
         cx.notify();
     }
 
-    fn load_thumbnail(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.history.thumbnail_generation += 1;
-        self.history.thumbnail = None;
-        let generation = self.history.thumbnail_generation;
-        let Some(entry) = self
-            .history
+    /// Loads thumbnails for listed images one at a time, keeping those already loaded.
+    fn load_thumbnails(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let history = &mut self.history;
+        let missing: Vec<i64> = history
             .entries
-            .get(self.history.selected)
+            .iter()
             .filter(|entry| matches!(entry.kind, Kind::Image))
-        else {
+            .map(|entry| entry.id)
+            .filter(|id| !history.thumbnails.contains_key(id))
+            .collect();
+        if missing.is_empty() {
             return;
-        };
-        let id = entry.id;
-        let task = cx.background_spawn(async move {
-            let (reply, bytes) = exchange(Command::Thumbnail { id }, &[]).ok()?;
-            matches!(reply, Reply::Png { .. })
-                .then(|| Arc::new(Image::from_bytes(ImageFormat::Png, bytes)))
-        });
+        }
+        history.thumbnail_generation += 1;
+        let generation = history.thumbnail_generation;
         cx.spawn_in(window, async move |this, cx| {
-            let image = task.await;
-            let _ = this.update_in(cx, |this, _, cx| {
-                if this.history.thumbnail_generation == generation {
-                    this.history.thumbnail = image.map(|image| (id, image));
+            for id in missing {
+                let image = cx
+                    .background_spawn(async move {
+                        let (reply, bytes) = exchange(Command::Thumbnail { id }, &[]).ok()?;
+                        matches!(reply, Reply::Png { .. })
+                            .then(|| Arc::new(Image::from_bytes(ImageFormat::Png, bytes)))
+                    })
+                    .await;
+                let current = this.update(cx, |this, cx| {
+                    let history = &mut this.history;
+                    if history.thumbnail_generation != generation {
+                        return false;
+                    }
+                    history.thumbnails.insert(id, image);
                     cx.notify();
+                    true
+                });
+                if !current.unwrap_or(false) {
+                    return;
                 }
-            });
+            }
         })
         .detach();
     }
@@ -251,7 +260,6 @@ impl Workspace {
         if next != selected {
             self.history.selected = next;
             self.history.scroll.scroll_to_item(next);
-            self.load_thumbnail(window, cx);
             cx.notify();
         }
     }
@@ -576,10 +584,9 @@ impl Workspace {
                             } else {
                                 colors.secondary
                             })
-                            .on_click(cx.listener(move |this, _, window, cx| {
+                            .on_click(cx.listener(move |this, _, _, cx| {
                                 if this.history.selected != index {
                                     this.history.selected = index;
-                                    this.load_thumbnail(window, cx);
                                     cx.notify();
                                 }
                             }))
@@ -612,11 +619,8 @@ impl Workspace {
                                     )
                                     .child(div().truncate().child(entry.preview.clone()))
                                     .when_some(
-                                        history
-                                            .thumbnail
-                                            .as_ref()
-                                            .filter(|(entry_id, _)| *entry_id == id),
-                                        |row, (_, image)| {
+                                        history.thumbnails.get(&id).cloned().flatten(),
+                                        |row, image| {
                                             row.child(
                                                 img(image.clone())
                                                     .w(px(144.))
