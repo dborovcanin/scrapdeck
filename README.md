@@ -85,7 +85,7 @@ Open **Clipboard history** with **Ctrl+Shift+H** or run `scrapdeck --history` fr
 
 To put clipboard items on a canvas, choose **Clipboard** in the canvas toolbar. The sidebar lists recent items with search and thumbnails, and updates as you copy. Drag an item onto the canvas to place it there, or double-click it to add it in the next free spot. Images and paths to existing local files are imported as attachments. The resulting block survives deletion of the source file or history entry.
 
-The service stores text, links, file paths, and the original bytes of PNG clipboard images. It caps individual text items at 1 MiB and PNGs at 16 MiB and 16 megapixels. By default it keeps up to 10,000 entries within 128 MiB of text and search index and 512 MiB of images and thumbnails, dropping the oldest entries to make room. Change these limits, or ask to be notified instead, in [`[clipboard]`](#configuration) of `config.toml`. The service skips clipboard offers carrying a supported sensitive hint. Unmarked clipboard content may be saved. **Pause** persists across restarts. **Clear** deletes saved history. The history database lives in `$XDG_DATA_HOME/scrapdeck-capture` (default `~/.local/share/scrapdeck-capture`). Raw history is outside the canvas chat context.
+The service stores text, links, file paths, and the original bytes of PNG clipboard images. It caps individual text items at 1 MiB and PNGs at 16 MiB and 16 megapixels. By default it keeps up to 10,000 entries within 128 MiB of text and search index and 512 MiB of images and thumbnails, dropping the oldest entries to make room. Change these limits, or ask to be notified instead, in [`[clipboard]`](#configuration) of `config.toml`. The service skips clipboard offers carrying a supported sensitive hint. Unmarked clipboard content may be saved. **Pause** persists across restarts. **Clear** deletes saved history. The history database lives in `clipboard` inside the [vault](#local-data) when one is set, and otherwise in `$XDG_DATA_HOME/scrapdeck-capture` (default `~/.local/share/scrapdeck-capture`). Raw history is outside the canvas chat context.
 
 ### Clipboard picker
 
@@ -240,7 +240,13 @@ When clipboard history reaches a limit, `"drop-oldest"` removes the oldest entri
 
 ## Local data
 
-The library uses the OS application data directory, typically `~/.local/share/scrapdeck` on Linux. Set `SCRAPDECK_DATA_DIR` to use a separate library. Captures and history are stored in SQLite with a full-text index that SQLite triggers keep current, and attachments are copied into the library. The desktop app and `scrapdeck-mcp` can use the same library at once. The app runs without a provider or network account.
+Set `vault` at the top of `config.toml` to keep all of Scrapdeck's data in one folder: the library at its root and clipboard history in its `clipboard` folder. It must be an absolute path or start with `~/`. The app, `scrapdeck-mcp`, and `scrapdeck-capture` read it when they start, so restart them after changing it. Existing data is not moved; to keep it, move `~/.local/share/scrapdeck` to the vault and `~/.local/share/scrapdeck-capture` to `clipboard` inside it while Scrapdeck is stopped.
+
+```toml
+vault = "~/Notes/scrapdeck"
+```
+
+Without a vault, the library uses the OS application data directory, typically `~/.local/share/scrapdeck` on Linux, and clipboard history uses `~/.local/share/scrapdeck-capture`. `SCRAPDECK_DATA_DIR` and `SCRAPDECK_CAPTURE_DATA_DIR` override either location. Captures and history are stored in SQLite with a full-text index that SQLite triggers keep current, and attachments are copied into the library. The desktop app and `scrapdeck-mcp` can use the same library at once. The app runs without a provider or network account.
 
 ## Development
 

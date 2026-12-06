@@ -4,6 +4,7 @@
 //! `[colors]` and then from `[colors.dark]` or `[colors.light]` for the active mode.
 //!
 //! ```toml
+//! vault = "~/Notes/scrapdeck"
 //! [colors]
 //! accent = "#88c0d0"
 //! [colors.dark]
@@ -24,7 +25,9 @@
 //! when_full = "drop-oldest" # or "notify"
 //! ```
 //!
-//! `[clipboard]` is read by the clipboard service, `scrapdeck-capture`.
+//! `[clipboard]` is read by the clipboard service, `scrapdeck-capture`. `vault` holds all of
+//! Scrapdeck's data, the library at its root and clipboard history in `clipboard`, and is read
+//! once at startup by each program.
 
 use anyhow::{Context, Result};
 use gpui::{App, Global, Hsla, Rgba, px};
@@ -35,6 +38,8 @@ use std::{fs, path::PathBuf, time::SystemTime};
 #[derive(Clone, Debug, Default, Deserialize, PartialEq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
+    /// Read by `scrapdeck_core::library` and the clipboard service, not by the window.
+    pub vault: Option<String>,
     pub colors: Colors,
     pub window: WindowConfig,
     pub animation: Animation,

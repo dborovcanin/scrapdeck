@@ -22,7 +22,7 @@ Serves Scrapdeck to MCP clients over stdio. For example:
   --canvas ID     Limit every tool to one canvas
   --no-clipboard  Hide clipboard history tools
   --attachments MODE  Use metadata, excerpts, or full (default)
-  --library DIR   Use this library instead of SCRAPDECK_DATA_DIR or the default
+  --library DIR   Use this library instead of SCRAPDECK_DATA_DIR, the vault, or the default
 ";
 
 fn main() {

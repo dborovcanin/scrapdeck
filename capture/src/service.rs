@@ -20,10 +20,14 @@ use std::{
     time::SystemTime,
 };
 
-fn data_directory() -> Result<PathBuf> {
-    let path = match std::env::var_os("SCRAPDECK_CAPTURE_DATA_DIR") {
-        Some(path) => std::path::absolute(path)?,
-        None => directories::BaseDirs::new()
+/// `SCRAPDECK_CAPTURE_DATA_DIR`, else `clipboard` in the configured vault, else the user data
+/// directory.
+fn data_directory(config: Option<&Path>) -> Result<PathBuf> {
+    let vault = config.map(read_vault).transpose()?.flatten();
+    let path = match (std::env::var_os("SCRAPDECK_CAPTURE_DATA_DIR"), vault) {
+        (Some(path), _) => std::path::absolute(path)?,
+        (None, Some(vault)) => vault.join("clipboard"),
+        (None, None) => directories::BaseDirs::new()
             .context("Could not find the user data directory")?
             .data_local_dir()
             .join("scrapdeck-capture"),
@@ -57,7 +61,9 @@ pub(crate) fn serve() -> Result<()> {
     if path.exists() {
         fs::remove_file(&path)?;
     }
-    let database = data_directory()?.join("history.sqlite");
+    let config = directories::ProjectDirs::from("", "", "scrapdeck")
+        .map(|dirs| dirs.config_dir().join("config.toml"));
+    let database = data_directory(config.as_deref())?.join("history.sqlite");
     OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -69,8 +75,7 @@ pub(crate) fn serve() -> Result<()> {
     fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
 
     let mut settings = Settings {
-        path: directories::ProjectDirs::from("", "", "scrapdeck")
-            .map(|dirs| dirs.config_dir().join("config.toml")),
+        path: config,
         modified: None,
     };
     settings.refresh(&mut history);
@@ -133,6 +138,38 @@ fn read_limits(path: &Path) -> Result<Limits> {
     }
 }
 
+/// The `vault` folder from `config.toml`, which must be absolute or start with `~/`. A file that
+/// does not parse is an error rather than a silent fallback, so history never splits.
+fn read_vault(path: &Path) -> Result<Option<PathBuf>> {
+    #[derive(Deserialize)]
+    struct File {
+        vault: Option<String>,
+    }
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error.into()),
+    };
+    let Some(vault) = toml::from_str::<File>(&text)
+        .with_context(|| format!("Reading vault from {}", path.display()))?
+        .vault
+    else {
+        return Ok(None);
+    };
+    let expanded = match vault.strip_prefix('~') {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => directories::BaseDirs::new()
+            .context("Could not find the home directory for ~ in vault")?
+            .home_dir()
+            .join(rest.trim_start_matches('/')),
+        _ => PathBuf::from(&vault),
+    };
+    ensure!(
+        expanded.is_absolute(),
+        "vault must be an absolute path or start with ~/, not {vault:?}"
+    );
+    Ok(Some(expanded))
+}
+
 fn serve_connection(
     stream: &mut UnixStream,
     history: &mut History,
@@ -184,4 +221,30 @@ fn serve_connection(
         _ => return Ok((history.handle(message)?, Vec::new())),
     };
     Ok((Reply::Png { bytes: bytes.len() }, bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{data_directory, read_vault};
+
+    #[test]
+    fn clipboard_history_lives_in_the_configured_vault() -> anyhow::Result<()> {
+        let temp = tempfile::tempdir()?;
+        let config = temp.path().join("config.toml");
+        assert_eq!(read_vault(&config)?, None);
+        let vault = temp.path().join("vault");
+        std::fs::write(
+            &config,
+            format!("vault = {:?}\n[clipboard]\nmax_entries = 5", vault),
+        )?;
+        assert_eq!(read_vault(&config)?, Some(vault.clone()));
+        if std::env::var_os("SCRAPDECK_CAPTURE_DATA_DIR").is_none() {
+            assert_eq!(data_directory(Some(&config))?, vault.join("clipboard"));
+        }
+        std::fs::write(&config, "vault = \"relative/path\"")?;
+        assert!(read_vault(&config).is_err());
+        std::fs::write(&config, "vault = [")?;
+        assert!(read_vault(&config).is_err());
+        Ok(())
+    }
 }
