@@ -173,6 +173,7 @@ mod tests {
         assert_eq!(replies[1]["result"]["isError"], false);
         let hits = &replies[2]["result"]["structuredContent"]["blocks"];
         assert_eq!(hits[0]["canvas"], canvas.id.to_string());
+        assert!(hits[0]["id"].is_string());
         assert_eq!(replies[3]["error"]["code"], -32601);
         assert_eq!(replies[4]["error"]["code"], -32700);
         Ok(())

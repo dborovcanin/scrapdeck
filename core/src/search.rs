@@ -9,6 +9,7 @@ const MAX_TERMS: usize = 16;
 /// One block that matches a query, with enough context to recognise it.
 #[derive(Clone, Debug, Serialize)]
 pub struct Hit {
+    #[serde(rename = "id")]
     pub card: Uuid,
     pub canvas: Uuid,
     pub canvas_name: String,
