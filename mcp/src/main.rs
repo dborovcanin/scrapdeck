@@ -178,4 +178,36 @@ mod tests {
         assert_eq!(replies[4]["error"]["code"], -32700);
         Ok(())
     }
+
+    #[test]
+    fn stars_blocks_and_lists_favorites() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let store = Store::open(temp.path().into())?;
+        let canvas = store.create("Inbox".into())?;
+        let block = store.add_text(canvas.id, "Door code 4417\nfor the flat".into(), None)?;
+        let server = Server::new(store, Scope::default());
+        let call = |name: &str, args: Value| server.call(name, &args).unwrap();
+        call("favorite_block", json!({"id": block.id}))?;
+        let favorites = call("list_favorites", json!({}))?;
+        assert_eq!(favorites["blocks"][0]["id"], block.id.to_string());
+        assert_eq!(favorites["blocks"][0]["title"], "Door code 4417");
+        assert_eq!(
+            call("get_block", json!({"id": block.id}))?["favorite"],
+            true
+        );
+        call("favorite_block", json!({"id": block.id, "favorite": false}))?;
+        assert_eq!(call("list_favorites", json!({}))?["blocks"], json!([]));
+        let read_only = Scope {
+            read_only: true,
+            ..Scope::default()
+        };
+        let server = Server::new(Store::open(temp.path().into())?, read_only);
+        assert!(
+            server
+                .call("favorite_block", &json!({"id": block.id}))
+                .is_none()
+        );
+        assert!(server.call("list_favorites", &json!({})).is_some());
+        Ok(())
+    }
 }

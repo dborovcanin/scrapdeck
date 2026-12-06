@@ -2,7 +2,7 @@ use anyhow::{Result, bail};
 use rusqlite::{Connection, TransactionBehavior};
 
 /// Each entry upgrades the library by one `user_version`.
-const MIGRATIONS: [&str; 6] = [
+const MIGRATIONS: [&str; 7] = [
     "CREATE TABLE spaces (id TEXT PRIMARY KEY, name TEXT NOT NULL);
     CREATE TABLE cards (
         id TEXT PRIMARY KEY,
@@ -101,6 +101,11 @@ const MIGRATIONS: [&str; 6] = [
         AND seq = (SELECT min(seq) FROM events first WHERE first.card = events.card);
     UPDATE events SET kind = 'deleted' WHERE description = 'Deleted capture';
     UPDATE events SET kind = 'restored' WHERE description = 'Restored capture';",
+    // Blocks the user starred, in the order they were added.
+    "CREATE TABLE favorites (
+        card TEXT PRIMARY KEY REFERENCES cards(id) ON DELETE CASCADE,
+        added_at TEXT NOT NULL
+    );",
 ];
 
 pub const VERSION: usize = MIGRATIONS.len();

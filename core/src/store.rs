@@ -313,6 +313,10 @@ impl Store {
             "DELETE FROM preferences WHERE name = ?1",
             [format!("zoom:{id}")],
         )?;
+        tx.execute(
+            "DELETE FROM favorites WHERE card IN (SELECT id FROM cards WHERE space = ?1)",
+            [&id],
+        )?;
         tx.execute("DELETE FROM cards WHERE space = ?1", [&id])?;
         let changed = tx.execute("DELETE FROM spaces WHERE id = ?1", [&id])?;
         anyhow::ensure!(changed == 1, "Space no longer exists.");
@@ -345,6 +349,36 @@ impl Store {
              ON CONFLICT(name) DO UPDATE SET value = excluded.value",
             [id.to_string()],
         )?;
+        Ok(())
+    }
+
+    /// Starred blocks that are not deleted, oldest first.
+    pub fn favorites(&self) -> Result<Vec<Uuid>> {
+        let db = self.reader.lock().unwrap();
+        let mut statement = db.prepare(
+            "SELECT favorites.card FROM favorites
+             JOIN cards ON cards.id = favorites.card AND cards.deleted_seq IS NULL
+             ORDER BY favorites.added_at, favorites.rowid",
+        )?;
+        let mut rows = statement.query([])?;
+        let mut result = Vec::new();
+        while let Some(row) = rows.next()? {
+            result.push(Uuid::parse_str(row.get_ref(0)?.as_str()?)?);
+        }
+        Ok(result)
+    }
+
+    pub fn set_favorite(&self, card: Uuid, favorite: bool) -> Result<()> {
+        let db = self.db.lock().unwrap();
+        if favorite {
+            db.execute(
+                "INSERT INTO favorites (card, added_at) VALUES (?1, ?2)
+                 ON CONFLICT(card) DO NOTHING",
+                params![card.to_string(), stamp(Utc::now())],
+            )?;
+        } else {
+            db.execute("DELETE FROM favorites WHERE card = ?1", [card.to_string()])?;
+        }
         Ok(())
     }
 
@@ -852,13 +886,35 @@ mod tests {
         };
         store.save(removed.id, &capture)?;
         store.save_annotation(removed.id, capture.id, None, "Annotation".into())?;
+        store.set_favorite(capture.id, true)?;
         store.delete_space(removed.id)?;
+        assert!(store.favorites()?.is_empty());
         assert_eq!(store.active()?, Some(kept.id));
         let spaces = store.load()?;
         assert_eq!(spaces.len(), 1);
         assert_eq!(spaces[0].name, "Notes");
         assert!(store.timeline(removed.id)?.is_empty());
         assert!(store.delete_space(kept.id).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn favorites_keep_their_order_and_hide_deleted_blocks() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = Store::open(root.path().into())?;
+        let space = store.create("Inbox".into())?;
+        let first = store.add_text(space.id, "First".into(), None)?;
+        let second = store.add_text(space.id, "Second".into(), None)?;
+        store.set_favorite(second.id, true)?;
+        store.set_favorite(first.id, true)?;
+        store.set_favorite(second.id, true)?;
+        assert_eq!(store.favorites()?, [second.id, first.id]);
+        store.delete_card(space.id, second.id)?;
+        assert_eq!(store.favorites()?, [first.id]);
+        store.restore_card(space.id, second.id)?;
+        assert_eq!(store.favorites()?, [second.id, first.id]);
+        store.set_favorite(first.id, false)?;
+        assert_eq!(store.favorites()?, [second.id]);
         Ok(())
     }
 
@@ -913,7 +969,8 @@ mod tests {
         {
             let db = store.db.lock().unwrap();
             db.execute_batch(
-                "ALTER TABLE events DROP COLUMN kind;
+                "DROP TABLE favorites;
+                ALTER TABLE events DROP COLUMN kind;
                 DROP TRIGGER cards_indexed;
                 DROP TRIGGER cards_reindexed;
                 DROP TRIGGER cards_unindexed;

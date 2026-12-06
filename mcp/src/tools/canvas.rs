@@ -37,6 +37,11 @@ pub const SPECS: &[Spec] = &[
             of an attached file. Small text files are included inline.",
     },
     Spec {
+        name: "list_favorites",
+        args: "",
+        about: "Blocks the user starred as important, in the order they were starred.",
+    },
+    Spec {
         name: "canvas_timeline",
         args: "canvas? limit?",
         about: "Recorded actions on a canvas, newest first: captures, annotations, deletions, \
@@ -62,6 +67,20 @@ pub fn call(server: &Server, name: &str, args: &Value) -> Result<Value> {
         }
         "read_canvas" => read_canvas(server, args),
         "get_block" => get_block(server, block_id(args, "id")?),
+        "list_favorites" => {
+            let mut favorites = Vec::new();
+            for id in store.favorites()? {
+                let Some(block) = store.block(id)? else {
+                    continue;
+                };
+                if server.visible(block.canvas) {
+                    favorites.push(json!({"id": id, "canvas": block.canvas,
+                        "canvas_name": block.canvas_name, "kind": block.card.content.kind(),
+                        "title": title(block.card.content.label())}));
+                }
+            }
+            Ok(json!({"blocks": favorites}))
+        }
         "canvas_timeline" => {
             let canvas = server.canvas(args)?;
             let events: Vec<_> = store
@@ -89,6 +108,7 @@ fn read_canvas(server: &Server, args: &Value) -> Result<Value> {
         .find(|space| space.id == id)
         .context("Canvas not found")?;
     let blocks: Vec<_> = space.cards.iter().rev().take(limit(args, 50)).collect();
+    let favorites = server.store.favorites()?;
     let included = |id: &Uuid| blocks.iter().any(|card| card.id == *id);
     let links: Vec<_> = space
         .links
@@ -100,7 +120,10 @@ fn read_canvas(server: &Server, args: &Value) -> Result<Value> {
         "id": space.id,
         "name": space.name,
         "total_blocks": space.cards.len(),
-        "blocks": blocks.iter().map(|card| summary(card)).collect::<Vec<_>>(),
+        "blocks": blocks
+            .iter()
+            .map(|card| summary(card, favorites.contains(&card.id)))
+            .collect::<Vec<_>>(),
         "links": links,
     }))
 }
@@ -138,13 +161,14 @@ fn get_block(server: &Server, id: Uuid) -> Result<Value> {
         "canvas": block.canvas,
         "canvas_name": block.canvas_name,
         "captured_at": card.captured_at,
+        "favorite": server.store.favorites()?.contains(&card.id),
         "content": content,
         "annotations": card.annotations.iter().map(|note| &note.body).collect::<Vec<_>>(),
         "links": block.links,
     }))
 }
 
-fn summary(card: &Card) -> Value {
+fn summary(card: &Card, favorite: bool) -> Value {
     let text = match &card.content {
         Content::File { name, mime, .. } => format!("{name} ({mime})"),
         content => content.label().chars().take(MAX_TEXT_CHARS).collect(),
@@ -156,5 +180,6 @@ fn summary(card: &Card) -> Value {
         "text": text,
         "annotations": card.annotations.iter().map(|note| &note.body).collect::<Vec<_>>(),
         "captured_at": card.captured_at,
+        "favorite": favorite,
     })
 }

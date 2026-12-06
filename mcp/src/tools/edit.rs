@@ -24,6 +24,11 @@ pub const SPECS: &[Spec] = &[
             Linking again replaces the label.",
     },
     Spec {
+        name: "favorite_block",
+        args: "id favorite?",
+        about: "Star a block so the user finds it in Favorites. Pass favorite false to unstar.",
+    },
+    Spec {
         name: "create_canvas",
         args: "name",
         about: "Create a canvas.",
@@ -59,6 +64,13 @@ pub fn call(server: &Server, name: &str, args: &Value) -> Result<Value> {
                 },
             )?;
             json!({"from": source, "to": target, "canvas": canvas})
+        }
+        "favorite_block" => {
+            let id = block_id(args, "id")?;
+            server.block_canvas(id)?;
+            let favorite = args["favorite"].as_bool().unwrap_or(true);
+            store.set_favorite(id, favorite)?;
+            json!({"block": id, "favorite": favorite})
         }
         "create_canvas" => {
             let name = text(args, "name")?.trim().to_owned();
