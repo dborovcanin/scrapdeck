@@ -5,7 +5,7 @@ use gpui::*;
 use gpui_component::{
     ActiveTheme as _, IndexPath, Sizable as _,
     button::{Button, ButtonVariants as _},
-    input::{Textarea, TextareaState},
+    input::{InputEvent, Textarea, TextareaState},
     searchable_list::SearchableListItem,
     select::{Select, SelectState},
 };
@@ -333,13 +333,14 @@ fn short(value: &str, count: usize) -> String {
 }
 
 struct Turn {
-    question: String,
-    answer: String,
+    question: SharedString,
+    answer: SharedString,
     provider: Provider,
 }
 
 struct Pending {
     question: String,
+    provider: Provider,
     cancelled: Arc<AtomicBool>,
 }
 
@@ -374,8 +375,17 @@ impl ChatPane {
                 cx,
             )
         });
-        let draft =
-            cx.new(|cx| TextareaState::new(window, cx).placeholder("Ask about this canvas…"));
+        let draft = cx.new(|cx| {
+            let mut input = TextareaState::new(window, cx).placeholder("Ask about this canvas…");
+            input.set_submit_on_enter(true, cx);
+            input
+        });
+        cx.subscribe_in(&draft, window, |this, _, event, window, cx| {
+            if matches!(event, InputEvent::PressEnter { shift: false, .. }) {
+                this.send(window, cx);
+            }
+        })
+        .detach();
         Self {
             provider,
             draft,
@@ -408,6 +418,13 @@ impl ChatPane {
 
     pub fn is_running(&self) -> bool {
         self.pending.is_some()
+    }
+
+    pub fn cancel(&mut self, cx: &mut Context<Self>) {
+        if let Some(pending) = &self.pending {
+            pending.cancelled.store(true, Ordering::Relaxed);
+            cx.notify();
+        }
     }
 
     pub fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -448,6 +465,7 @@ impl ChatPane {
         }
         self.pending = Some(Pending {
             question,
+            provider,
             cancelled,
         });
         self.status = None;
@@ -462,8 +480,8 @@ impl ChatPane {
                 };
                 match result {
                     Ok(Ok(answer)) => this.turns.push(Turn {
-                        question: pending.question,
-                        answer,
+                        question: pending.question.into(),
+                        answer: answer.into(),
                         provider,
                     }),
                     failure => {
@@ -504,46 +522,61 @@ impl Render for ChatPane {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.theme().colors;
         let busy = self.pending.is_some();
+        let mono = cx.theme().mono_font_family.clone();
+        let size = cx.theme().mono_font_size;
+        let prompt = |question: SharedString| {
+            div()
+                .flex()
+                .gap_3()
+                .px_3()
+                .py_2()
+                .bg(colors.secondary)
+                .child(div().flex_shrink_0().text_color(colors.primary).child("›"))
+                .child(div().min_w_0().flex_1().child(question))
+        };
         div()
+            .id("chat-terminal")
             .size_full()
             .min_w_0()
             .min_h_0()
             .flex()
             .flex_col()
+            .bg(colors.background)
+            .font_family(mono)
+            .text_size(size)
+            .line_height(px(21.))
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap_3()
-                    .p_3()
+                    .px_4()
+                    .py_3()
                     .border_b_1()
                     .border_color(colors.border)
-                    .child(div().font_weight(FontWeight::SEMIBOLD).child("Canvas chat"))
                     .child(
-                        div().w(px(144.)).h(px(32.)).child(
-                            Select::new(&self.provider)
-                                .accessibility_label("Chat provider")
-                                .disabled(busy),
-                        ),
-                    ),
+                        Select::new(&self.provider)
+                            .w(px(160.))
+                            .accessibility_label("Chat provider")
+                            .disabled(busy),
+                    )
+                    .when_some(self.scope.as_ref(), |header, scope| {
+                        let links = scope.records["links"].as_array().map_or(0, Vec::len);
+                        header.child(
+                            div()
+                                .min_w_0()
+                                .truncate()
+                                .text_xs()
+                                .text_color(colors.muted_foreground)
+                                .child(format!(
+                                    "{}  ·  {}/{} blocks  ·  {links} links",
+                                    scope.name,
+                                    scope.sources.len(),
+                                    scope.total
+                                )),
+                        )
+                    }),
             )
-            .when_some(self.scope.as_ref(), |pane, scope| {
-                let links = scope.records["links"].as_array().map_or(0, Vec::len);
-                let link_label = if links == 1 { "link" } else { "links" };
-                pane.child(
-                    div()
-                        .px_3()
-                        .py_2()
-                        .text_xs()
-                        .text_color(colors.muted_foreground)
-                        .child(format!(
-                            "{} · {} of {} blocks · {links} {link_label} · attachment contents excluded",
-                            scope.name,
-                            scope.sources.len(),
-                            scope.total,
-                        )),
-                )
-            })
             .child(
                 div()
                     .id("chat-history")
@@ -551,86 +584,87 @@ impl Render for ChatPane {
                     .min_h_0()
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
-                    .px_3()
+                    .p_4()
                     .when(self.turns.is_empty() && !busy, |feed| {
                         feed.child(
                             div()
-                                .p_4()
                                 .text_color(colors.muted_foreground)
-                                .child("Ask a question about the current canvas."),
+                                .child("Ask about this canvas. Attachment contents stay local."),
                         )
                     })
-                    .children(self.turns.iter().map(|turn| {
+                    .children(self.turns.iter().enumerate().map(|(index, turn)| {
                         let citations = self
                             .scope
                             .iter()
                             .flat_map(|scope| scope.sources.iter())
                             .filter(|(id, _)| turn.answer.contains(&id.to_string()));
+                        let answer = turn.answer.clone();
                         div()
-                            .mb_4()
-                            .child(
-                                div()
-                                    .px_3()
-                                    .py_2()
-                                    .rounded_md()
-                                    .bg(colors.secondary)
-                                    .child(turn.question.clone()),
-                            )
-                            .child(
-                                div()
-                                    .mt_2()
-                                    .text_xs()
-                                    .text_color(colors.primary)
-                                    .child(turn.provider.label()),
-                            )
-                            .child(div().mt_1().text_sm().child(turn.answer.clone()))
+                            .id(("chat-turn", index))
+                            .mb_5()
+                            .child(prompt(turn.question.clone()))
                             .child(
                                 div()
                                     .flex()
-                                    .flex_wrap()
-                                    .gap_2()
+                                    .items_center()
+                                    .justify_between()
                                     .mt_2()
-                                    .children(citations.map(|(id, label)| {
-                                        let id = *id;
-                                        let open = self.open_source.clone();
-                                        Button::new(SharedString::from(format!("source-{id}")))
+                                    .px_3()
+                                    .child(
+                                        div()
+                                            .text_color(colors.primary)
+                                            .child(format!("• {}", turn.provider.label())),
+                                    )
+                                    .child(
+                                        Button::new("copy-answer")
                                             .small()
-                                            .label(label.clone())
-                                            .on_click(move |_, window, cx| open(id, window, cx))
-                                    })),
+                                            .ghost()
+                                            .label("Copy answer")
+                                            .on_click(move |_, _, cx| {
+                                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                                    answer.to_string(),
+                                                ))
+                                            }),
+                                    ),
                             )
+                            .child(div().px_3().mt_1().child(turn.answer.clone()))
+                            .child(div().flex().flex_wrap().gap_1().px_2().mt_2().children(
+                                citations.map(|(id, label)| {
+                                    let id = *id;
+                                    let open = self.open_source.clone();
+                                    Button::new(SharedString::from(format!("source-{id}")))
+                                        .small()
+                                        .ghost()
+                                        .label(label.clone())
+                                        .on_click(move |_, window, cx| open(id, window, cx))
+                                }),
+                            ))
                     }))
                     .when_some(self.pending.as_ref(), |feed, pending| {
-                        feed.child(
+                        let status = if pending.cancelled.load(Ordering::Relaxed) {
+                            "Cancelling…"
+                        } else {
+                            "Working…"
+                        };
+                        feed.child(prompt(pending.question.clone().into())).child(
                             div()
-                                .p_3()
-                                .rounded_md()
-                                .bg(colors.secondary)
-                                .child(pending.question.clone()),
-                        )
-                        .child(
-                            div()
-                                .p_2()
-                                .text_xs()
+                                .px_3()
+                                .py_2()
                                 .text_color(colors.muted_foreground)
-                                .child(if pending.cancelled.load(Ordering::Relaxed) {
-                                    "Cancelling…"
-                                } else {
-                                    "Waiting for an answer…"
-                                }),
+                                .child(format!("• {}  {status}", pending.provider.label())),
                         )
                     }),
             )
             .child(
                 div()
-                    .p_3()
+                    .px_4()
+                    .py_3()
                     .border_t_1()
                     .border_color(colors.border)
-                    .when_some(self.status.as_ref(), |input, (error, message)| {
-                        input.child(
+                    .when_some(self.status.as_ref(), |composer, (error, message)| {
+                        composer.child(
                             div()
                                 .mb_2()
-                                .text_sm()
                                 .text_color(if *error {
                                     colors.danger
                                 } else {
@@ -639,45 +673,72 @@ impl Render for ChatPane {
                                 .child(message.clone()),
                         )
                     })
-                    .child(Textarea::new(&self.draft).h(px(74.)).disabled(busy))
                     .child(
                         div()
-                            .mt_2()
                             .flex()
                             .gap_2()
-                            .when(busy, |actions| {
-                                actions.child(
-                                    Button::new("cancel-chat").small().label("Cancel").on_click(
-                                        cx.listener(|this, _, _, cx| {
-                                            if let Some(pending) = &this.pending {
-                                                pending.cancelled.store(true, Ordering::Relaxed);
-                                            }
-                                            cx.notify();
-                                        }),
-                                    ),
+                            .items_start()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(colors.border)
+                            .bg(colors.secondary)
+                            .p_2()
+                            .child(div().ml_1().text_color(colors.primary).child("›"))
+                            .child(
+                                div().flex_1().min_w_0().child(
+                                    Textarea::new(&self.draft)
+                                        .h(px(58.))
+                                        .appearance(false)
+                                        .bordered(false)
+                                        .readonly(busy)
+                                        .aria_label("Chat prompt"),
+                                ),
+                            )
+                            .when(busy, |prompt| {
+                                prompt.child(
+                                    Button::new("cancel-chat")
+                                        .small()
+                                        .label("Cancel")
+                                        .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
                                 )
                             })
-                            .when(!busy, |actions| {
-                                actions
-                                    .child(
-                                        Button::new("send-chat")
-                                            .primary()
-                                            .small()
-                                            .bg(colors.primary)
-                                            .text_color(colors.primary_foreground)
-                                            .label("Send with context")
-                                            .on_click(cx.listener(|this, _, window, cx| {
+                            .when(!busy, |prompt| {
+                                prompt.child(
+                                    Button::new("send-chat")
+                                        .primary()
+                                        .small()
+                                        .label("Send")
+                                        .on_click(
+                                            cx.listener(|this, _, window, cx| {
                                                 this.send(window, cx)
-                                            })),
-                                    )
-                                    .child(
-                                        Button::new("copy-chat")
-                                            .small()
-                                            .label("Copy prompt")
-                                            .on_click(
-                                                cx.listener(|this, _, _, cx| this.copy_prompt(cx)),
-                                            ),
-                                    )
+                                            }),
+                                        ),
+                                )
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .mt_2()
+                            .text_xs()
+                            .text_color(colors.muted_foreground)
+                            .child(if busy {
+                                "Esc to cancel"
+                            } else {
+                                "Enter to send · Shift+Enter for a newline"
+                            })
+                            .when(!busy, |actions| {
+                                actions.child(
+                                    Button::new("copy-chat")
+                                        .ghost()
+                                        .small()
+                                        .label("Copy prompt")
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| this.copy_prompt(cx)),
+                                        ),
+                                )
                             }),
                     ),
             )

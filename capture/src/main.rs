@@ -1,6 +1,8 @@
 #[cfg(target_os = "linux")]
 mod backend;
 #[cfg(target_os = "linux")]
+mod cli;
+#[cfg(target_os = "linux")]
 mod history;
 #[cfg(target_os = "linux")]
 mod picture;
@@ -9,7 +11,7 @@ mod service;
 
 #[cfg(target_os = "linux")]
 fn main() {
-    if let Err(error) = service::run() {
+    if let Err(error) = cli::run() {
         eprintln!("Scrapdeck capture: {error:#}");
         std::process::exit(1);
     }

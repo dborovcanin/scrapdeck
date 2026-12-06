@@ -11,7 +11,7 @@ use std::{
 };
 use uuid::Uuid;
 
-pub const MIN_ZOOM: f32 = 0.5;
+pub const MIN_ZOOM: f32 = 0.125;
 pub const MAX_ZOOM: f32 = 2.0;
 
 pub type Timestamp = DateTime<Utc>;
@@ -446,6 +446,10 @@ impl Store {
     }
 
     pub fn move_card(&self, space: Uuid, id: Uuid, x: f32, y: f32) -> Result<()> {
+        anyhow::ensure!(
+            x.is_finite() && y.is_finite(),
+            "Invalid canvas coordinates."
+        );
         self.db.lock().unwrap().execute(
             "UPDATE cards SET x = ?1, y = ?2 WHERE id = ?3 AND space = ?4 AND deleted_seq IS NULL",
             params![x, y, id.to_string(), space.to_string()],

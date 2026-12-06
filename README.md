@@ -8,39 +8,44 @@ Scrapdeck needs Rust through rustup, Git 2.30 or newer for the SHA-256 repositor
 
 ### Install on Linux
 
+Scrapdeck has two executables. `scrapdeck-capture serve` records clipboard history in the background. Other `scrapdeck-capture` commands let scripts, Rofi, and agents query that service. `scrapdeck` opens the desktop app with History and the canvas workspace.
+
 Install the build dependencies for your distribution.
 
 ```sh
 # Debian or Ubuntu
-sudo apt install build-essential pkg-config libfontconfig1-dev libxkbcommon-dev
+sudo apt install build-essential pkg-config libfontconfig-dev libxcb1-dev \
+  libxkbcommon-dev libxkbcommon-x11-dev
 
 # Fedora
-sudo dnf install gcc make pkgconf-pkg-config fontconfig-devel libxkbcommon-devel
+sudo dnf install gcc make pkgconf-pkg-config fontconfig-devel libxcb-devel \
+  libxkbcommon-devel libxkbcommon-x11-devel
 
 # Arch Linux
-sudo pacman -S --needed base-devel fontconfig libxkbcommon
+sudo pacman -S --needed base-devel fontconfig libxcb libxkbcommon libxkbcommon-x11
 ```
 
-Then clone, install, and launch.
+Clone the repository, install the pinned Rust toolchain, and install Scrapdeck.
 
 ```sh
 git clone https://github.com/dborovcanin/scrapdeck.git
 cd scrapdeck
+rustup toolchain install
 make install
+export PATH="$HOME/.local/bin:$PATH"
 scrapdeck
 ```
 
-Run Scrapdeck in a Wayland or X11 session with a compatible graphics driver. The file picker uses your desktop portal.
+By default, the executables go in `~/.local/bin`. The launcher, icon, and systemd user units go under `~/.local/share`. Add the PATH line to your shell startup file if needed. Run the desktop in a Wayland or X11 session with a compatible graphics driver. The file picker uses your desktop portal.
 
-`make install` builds in release mode and installs the desktop and capture binaries in `~/.local/bin`. It also installs the application launcher, logo, and optional systemd user services under `~/.local/share`. If the shell cannot find the command, add `~/.local/bin` to your `PATH` or run `~/.local/bin/scrapdeck`.
+Use `make install-capture` for the capture service and CLI alone. This target needs the Rust toolchain and a C build toolchain for bundled SQLite. Use `make install-desktop` for just the app and its launcher, icon, and optional desktop service.
 
 ```sh
 make install PREFIX=/usr/local
 make install PREFIX=/usr DESTDIR="$PWD/package"
-cargo run --locked
 ```
 
-`PREFIX` changes the install location, and `BINDIR` and `DATADIR` override its individual directories. `DESTDIR` stages files for packaging. `cargo run` opens the app directly from the checkout.
+`PREFIX` sets the install location, and `BINDIR` and `DATADIR` override individual directories. `DESTDIR` stages the install for packaging. [Linux CI](.github/workflows/ci.yml) also produces a staged x86-64 install archive in the GitHub Actions run artifacts.
 
 ### Build on macOS or Windows
 
@@ -48,20 +53,25 @@ Use a native Rust toolchain with Xcode command-line tools on macOS or the Visual
 
 ## Clipboard history on Linux
 
-Install `wl-clipboard` for Wayland or `xclip` for X11 using your distribution's package manager. Wayland requires clipboard data-control support, as provided by Sway. X11 uses XFixes selection events. Scrapdeck uses Wayland when both are available. Start the capture service explicitly from your graphical session to begin recording. It works with the desktop app closed.
+Install `wl-clipboard` for Wayland or `xclip` for native X11. Wayland requires clipboard data-control support, as provided by Sway. X11 uses XFixes selection events. Scrapdeck uses Wayland when both are available.
+
+Start the capture service from a terminal inside your graphical session to begin recording. It keeps running with the desktop app closed.
 
 ```sh
-make install-capture        # or use make install to install both components
 scrapdeck-capture serve     # foreground, stop with Ctrl+C
 ```
 
-To run it as a user service instead:
+To leave it running through the systemd user manager instead:
 
 ```sh
 systemctl --user daemon-reload
-systemctl --user import-environment WAYLAND_DISPLAY  # use DISPLAY in a native X11 session
+systemctl --user import-environment WAYLAND_DISPLAY  # Wayland
+# systemctl --user import-environment DISPLAY       # instead, on native X11
 systemctl --user start scrapdeck-capture.service
+scrapdeck-capture status
 ```
+
+Stop it with `systemctl --user stop scrapdeck-capture.service`. Its unit is separate from `scrapdeck.service`, which keeps the desktop app ready to open from a shortcut or the tray.
 
 Open **Clipboard history** with **Ctrl+Shift+H** or run `scrapdeck --history` from a desktop shortcut. Search, use the arrow keys to select a result, and press **Enter** to copy it. The selected image shows a thumbnail. Choose a canvas in **Save to**, then click **Save** on an item. Images and paths to existing local files are imported as attachments. The resulting block survives deletion of the source file or history entry.
 
@@ -74,6 +84,7 @@ scrapdeck-capture status
 scrapdeck-capture list "search text"    # JSON results, newest first
 scrapdeck-capture list "" 42           # page before ID 42
 scrapdeck-capture get 42               # original clipboard bytes
+scrapdeck-capture thumbnail 42 > preview.png  # for an image entry
 scrapdeck-capture restore 42           # copy entry to the clipboard
 scrapdeck-capture delete 42
 scrapdeck-capture pause
@@ -82,7 +93,7 @@ scrapdeck-capture clear
 rofi -show clipboard -modes 'clipboard:scrapdeck-capture'
 ```
 
-The CLI uses a Unix socket at `$XDG_RUNTIME_DIR/scrapdeck-capture/history.sock`. Clients send one newline-terminated UTF-8 JSON request per connection and receive one newline-terminated JSON reply. Every request includes `"version":1` and an `"op"` value. Operations are `status`, `list` (optional `query` and `before`), `get`, `restore`, `delete` (each takes `id`), `pause`, `resume`, and `clear`. For example, `{"version":1,"op":"list","query":"notes"}` returns a page with `entries`, `recording`, and `next_before`. Reuse `next_before` as `before` to continue the same search. Entries expose `id`, Unix seconds in `captured_at`, `kind`, and `preview`. A `get` reply includes the full `text` for text, links, and file paths. For images, `get` returns a JSON header such as `{"result":"png","bytes":1234}` followed by exactly that many raw PNG bytes. `thumbnail` takes the same `id` and returns a small PNG in the same format.
+The CLI uses a Unix socket at `$XDG_RUNTIME_DIR/scrapdeck-capture/history.sock`. Clients send one newline-terminated UTF-8 JSON request per connection and receive one newline-terminated JSON reply. Every request includes `"version":1` and an `"op"` value. Operations are `status`, `list` (optional `query` and `before`), `get`, `thumbnail`, `restore`, `delete` (each takes `id`), `pause`, `resume`, and `clear`. For example, `{"version":1,"op":"list","query":"notes"}` returns a page with `entries`, `recording`, and `next_before`. Reuse `next_before` as `before` to continue the same search. Entries expose `id`, Unix seconds in `captured_at`, `kind`, and `preview`. A `get` reply includes the full `text` for text, links, and file paths. For images, `get` returns a JSON header such as `{"result":"png","bytes":1234}` followed by exactly that many raw PNG bytes. `thumbnail` takes the same `id` and returns a small PNG in the same format.
 
 Scripts and local agents can use `list` to find relevant entries and `get ID` to retrieve one selected item. The CLI writes raw UTF-8 or PNG to stdout, so an image can be exported with `scrapdeck-capture get ID > capture.png`. Canvas chat continues to use the canvas context described below.
 
@@ -92,7 +103,7 @@ Scripts and local agents can use `list` to find relevant entries and `get ID` to
 - Create a space with **+** in the sidebar. Right-click a space to rename it or confirm deletion of the space and its captures.
 - Drag blocks to arrange them. Open **Info** with the block’s info icon to view the capture and add or edit annotations.
 - Right-click a block, choose **Link to block**, and select the target. Add relationship text and save. Click the link label to edit or remove it.
-- Use the canvas zoom controls or hold Ctrl while scrolling over the canvas. The percentage resets zoom. Each canvas remembers its zoom level.
+- Pan in any direction with a trackpad, the middle mouse button, or **Pan** and a left-button drag. Press **H** to toggle Pan. On a mouse wheel, hold Shift to pan horizontally. Hold Ctrl while scrolling to zoom at the pointer. Use **Fit** or **Home** to bring the board back into view. Each canvas remembers its zoom level.
 - Right-click a block or use its Info panel to **Delete block**. **Undo delete** restores the latest deleted block in that canvas, even after restarting.
 - Open **Timeline** to review captures, annotations, deletions, and restores by day. Click a row for a live block to see its source.
 - Use **Ctrl+N** for a text note, **Ctrl+V** for paste on the canvas, **Ctrl+Shift+V** to capture from an edit field, and **Ctrl+Enter** to save the active editor. Use **Esc** to close the detail pane, then hide the window.
@@ -105,7 +116,7 @@ Install and sign in to the agent you want to use. Scrapdeck finds the executable
 - [Claude Code setup](https://code.claude.com/docs/en/setup)
 - [OpenCode installation](https://opencode.ai/docs/)
 
-Open a canvas and choose **Chat**, then select Codex, Claude Code, or OpenCode. **Send with context** sends the question, recent turns, and the canvas snapshot shown in the chat header. The snapshot includes up to 32 blocks, recent annotations, and links between included blocks. It includes attachment names and types. Attachment bytes stay local. Choose **Copy prompt** to review or paste the exact context yourself.
+Open a canvas and choose **Chat**, then select Codex, Claude Code, or OpenCode. Type into the terminal-style prompt. **Enter** sends, **Shift+Enter** adds a line, and **Esc** cancels a running request. Chat sends the question, recent turns, and the canvas snapshot shown in the header. The snapshot includes up to 32 blocks, recent annotations, and links between included blocks. It includes attachment names and types. Attachment bytes stay local. Choose **Copy prompt** to review or paste the exact context yourself.
 
 Scrapdeck launches the installed client from a temporary directory with provider-specific tool restrictions. The client owns authentication and makes the model request. **Cancel** stops the request. Click a cited block in an answer to reopen it on the canvas.
 
@@ -146,9 +157,9 @@ The library uses the OS application data directory, typically `~/.local/share/sc
 ## Development
 
 ```sh
-cargo fmt --check
-cargo test --locked
-cargo clippy --locked --all-targets -- -D warnings
+cargo fmt --all --check
+cargo test --workspace --locked
+cargo clippy --workspace --locked --all-targets -- -D warnings
 ```
 
 ## Status

@@ -8,7 +8,7 @@ export SCRAPDECK_INSTALL_BIN_DIR := $(BINDIR)
 export SCRAPDECK_INSTALL_DATA_DIR := $(DATADIR)
 export SCRAPDECK_INSTALL_ROOT := $(DESTDIR)
 
-.PHONY: build build-capture install install-capture
+.PHONY: build build-capture install install-capture install-desktop
 
 build:
 	$(CARGO) build --release --locked --target-dir "$(CARGO_TARGET_DIR)" --bin scrapdeck
@@ -28,8 +28,10 @@ install-capture: build-capture scrapdeck-capture.service.in
 	install -Dm755 "$(CARGO_TARGET_DIR)/release/scrapdeck-capture" "$$SCRAPDECK_INSTALL_ROOT$$executable"; \
 	install -Dm644 "$$entry" "$$SCRAPDECK_INSTALL_ROOT$$SCRAPDECK_INSTALL_DATA_DIR/systemd/user/scrapdeck-capture.service"
 
+install: install-capture install-desktop
+
 # Pass the executable path as an argument so launchers can expand literal percent signs.
-install: build install-capture scrapdeck.desktop scrapdeck.service.in logo.png
+install-desktop: build scrapdeck.desktop scrapdeck.service.in logo.png
 	@set -eu; \
 	executable="$$SCRAPDECK_INSTALL_BIN_DIR/scrapdeck"; \
 	icon="$$SCRAPDECK_INSTALL_DATA_DIR/pixmaps/scrapdeck.png"; \
