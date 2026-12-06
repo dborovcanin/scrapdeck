@@ -48,19 +48,33 @@ enum Capture {
     Image(Image),
 }
 
-struct MoveCard(Uuid);
+struct MoveCard {
+    id: Uuid,
+    space: Uuid,
+    offset: Cell<Point<Pixels>>,
+}
 
-struct DragPreview;
+struct DragPreview {
+    face: Option<(Card, Option<PathBuf>)>,
+    selected: bool,
+    source: Rc<Cell<Option<Uuid>>>,
+    id: Uuid,
+}
+
+impl Drop for DragPreview {
+    fn drop(&mut self) {
+        if self.source.get() == Some(self.id) {
+            self.source.set(None);
+        }
+    }
+}
+
 impl Render for DragPreview {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let colors = cx.theme().colors;
-        div()
-            .w(px(WIDTH))
-            .h(px(34.))
-            .rounded_md()
-            .border_1()
-            .border_color(colors.primary)
-            .bg(colors.secondary)
+        match &self.face {
+            Some((card, preview)) => card_face(card, preview.clone(), self.selected, cx),
+            None => div(),
+        }
     }
 }
 
@@ -72,6 +86,7 @@ pub struct Workspace {
     focus: FocusHandle,
     scroll: ScrollHandle,
     origin: Rc<Cell<Point<Pixels>>>,
+    dragged_card: Rc<Cell<Option<Uuid>>>,
     theme_picker: Entity<SelectState<Vec<ThemePreference>>>,
     note: Entity<TextareaState>,
     name: Entity<InputState>,
@@ -130,6 +145,7 @@ impl Workspace {
             panel: Panel::Closed,
             scroll: ScrollHandle::new(),
             origin: Rc::default(),
+            dragged_card: Rc::default(),
             theme_picker,
             note: cx
                 .new(|cx| TextareaState::new(window, cx).placeholder("Write or paste a thought…")),
@@ -555,11 +571,11 @@ impl Workspace {
         true
     }
 
-    fn drop_point(&self, window: &Window) -> Point<Pixels> {
-        let position = window.mouse_position() - self.origin.get();
+    fn drop_point(&self, window: &Window, offset: Point<Pixels>) -> Point<Pixels> {
+        let position = window.mouse_position() - self.origin.get() - offset;
         point(
-            px((f32::from(position.x) - 20.).clamp(0., 250_000.)),
-            px((f32::from(position.y) - 20.).clamp(0., 250_000.)),
+            px(f32::from(position.x).clamp(0., 250_000.)),
+            px(f32::from(position.y).clamp(0., 250_000.)),
         )
     }
 
@@ -667,23 +683,25 @@ impl Workspace {
                             this.active,
                             Utc::now(),
                             files.0.iter().cloned().map(Capture::File).collect(),
-                            Some(this.drop_point(window)),
+                            Some(this.drop_point(window, point(px(20.), px(20.)))),
                             window,
                             cx,
                         );
                     }))
                     .on_drop(cx.listener(|this, moving: &MoveCard, window, cx| {
-                        let point = this.drop_point(window);
+                        if this.space().id != moving.space {
+                            return;
+                        }
+                        let point = this.drop_point(window, moving.offset.get());
                         let x = f32::from(point.x);
                         let y = f32::from(point.y);
-                        let space = this.space().id;
-                        match this.store.move_card(space, moving.0, x, y) {
+                        match this.store.move_card(moving.space, moving.id, x, y) {
                             Ok(()) => {
                                 let index = this.active;
                                 if let Some(card) = this.spaces[index]
                                     .cards
                                     .iter_mut()
-                                    .find(|card| card.id == moving.0)
+                                    .find(|card| card.id == moving.id)
                                 {
                                     card.x = x;
                                     card.y = y;
@@ -749,72 +767,53 @@ impl Workspace {
         let colors = cx.theme().colors;
         let id = card.id;
         let selected = self.panel == Panel::Card(id);
-        let preview = matches!(card.content, Content::File { preview: true, .. })
-            .then(|| self.store.preview_path(id));
-        div()
+        let space = self.space().id;
+        let workspace = cx.weak_entity();
+        let source = self.dragged_card.clone();
+        card_face(card, self.preview_path(card), selected, cx)
             .id(SharedString::from(id.to_string()))
             .absolute()
             .top(px(card.y))
             .left(px(card.x))
-            .w(px(WIDTH))
-            .h(px(HEIGHT))
-            .flex()
-            .flex_col()
-            .gap_2()
-            .rounded_lg()
-            .border_1()
-            .border_color(if selected {
-                colors.primary
-            } else {
-                colors.border
+            .when(cx.has_active_drag() && source.get() == Some(id), |tile| {
+                tile.opacity(0.)
             })
-            .bg(colors.secondary)
-            .p_3()
-            .overflow_hidden()
             .cursor_pointer()
             .hover(move |style| style.border_color(colors.muted_foreground))
             .on_click(
                 cx.listener(move |this, _, window, cx| this.set_panel(Panel::Card(id), window, cx)),
             )
-            .on_drag(MoveCard(id), |_, _, _, cx| cx.new(|_| DragPreview))
-            .child(
-                div()
-                    .flex()
-                    .justify_between()
-                    .text_xs()
-                    .text_color(colors.muted_foreground)
-                    .child(div().text_color(colors.primary).child(card.content.kind()))
-                    .child(
-                        card.captured_at
-                            .with_timezone(&Local)
-                            .format("%H:%M")
-                            .to_string(),
-                    ),
+            .on_drag(
+                MoveCard {
+                    id,
+                    space,
+                    offset: Cell::default(),
+                },
+                move |moving, offset, _, cx| {
+                    moving.offset.set(offset);
+                    let face = workspace.upgrade().and_then(|workspace| {
+                        let workspace = workspace.read(cx);
+                        workspace
+                            .space()
+                            .cards
+                            .iter()
+                            .find(|card| card.id == id)
+                            .map(|card| (card.clone(), workspace.preview_path(card)))
+                    });
+                    source.set(Some(id));
+                    cx.new(|_| DragPreview {
+                        face,
+                        selected,
+                        source: source.clone(),
+                        id,
+                    })
+                },
             )
-            .when_some(preview, |tile, path| {
-                tile.child(
-                    img(path)
-                        .w_full()
-                        .h(px(77.))
-                        .rounded_sm()
-                        .object_fit(ObjectFit::Contain),
-                )
-            })
-            .child(
-                div()
-                    .text_sm()
-                    .overflow_hidden()
-                    .child(excerpt(card.content.label(), 160)),
-            )
-            .when_some(card.annotations.last(), |tile, annotation| {
-                tile.child(
-                    div()
-                        .text_xs()
-                        .text_color(colors.muted_foreground)
-                        .overflow_hidden()
-                        .child(excerpt(&annotation.body, 75)),
-                )
-            })
+    }
+
+    fn preview_path(&self, card: &Card) -> Option<PathBuf> {
+        matches!(card.content, Content::File { preview: true, .. })
+            .then(|| self.store.preview_path(card.id))
     }
 
     fn timeline(&self, events: &[Event], cx: &mut Context<Self>) -> impl IntoElement {
@@ -1272,6 +1271,65 @@ impl Render for Workspace {
                     ),
             )
     }
+}
+
+fn card_face(card: &Card, preview: Option<PathBuf>, selected: bool, cx: &App) -> Div {
+    let colors = cx.theme().colors;
+    div()
+        .text_color(colors.foreground)
+        .w(px(WIDTH))
+        .h(px(HEIGHT))
+        .flex()
+        .flex_col()
+        .gap_2()
+        .rounded_lg()
+        .border_1()
+        .border_color(if selected {
+            colors.primary
+        } else {
+            colors.border
+        })
+        .bg(colors.secondary)
+        .p_3()
+        .overflow_hidden()
+        .child(
+            div()
+                .flex()
+                .justify_between()
+                .text_xs()
+                .text_color(colors.muted_foreground)
+                .child(div().text_color(colors.primary).child(card.content.kind()))
+                .child(
+                    card.captured_at
+                        .with_timezone(&Local)
+                        .format("%H:%M")
+                        .to_string(),
+                ),
+        )
+        .when_some(preview, |tile, path| {
+            tile.child(
+                img(path)
+                    .w_full()
+                    .h(px(77.))
+                    .rounded_sm()
+                    .object_fit(ObjectFit::Contain),
+            )
+        })
+        .child(
+            div()
+                .text_sm()
+                .overflow_hidden()
+                .child(excerpt(card.content.label(), 160)),
+        )
+        .when_some(card.annotations.last(), |tile, annotation| {
+            tile.child(
+                div()
+                    .text_xs()
+                    .text_color(colors.muted_foreground)
+                    .overflow_hidden()
+                    .child(excerpt(&annotation.body, 75)),
+            )
+        })
 }
 
 fn button(
