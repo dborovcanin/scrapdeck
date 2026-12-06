@@ -886,6 +886,7 @@ impl Workspace {
         {
             let viewport = self.scroll.bounds().size;
             let current = self.scroll.offset();
+            let zoom = self.spaces[index].zoom;
             if viewport.width > px(0.) && viewport.height > px(0.) {
                 let reveal = |offset: Pixels, edge: Pixels, length: Pixels, viewport: Pixels| {
                     let start = -edge;
@@ -893,8 +894,18 @@ impl Workspace {
                     offset.clamp(start, end)
                 };
                 self.scroll.set_offset(point(
-                    reveal(current.x, position.x, px(WIDTH + MARGIN), viewport.width),
-                    reveal(current.y, position.y, px(HEIGHT + MARGIN), viewport.height),
+                    reveal(
+                        current.x,
+                        position.x * zoom,
+                        px((WIDTH + MARGIN) * zoom),
+                        viewport.width,
+                    ),
+                    reveal(
+                        current.y,
+                        position.y * zoom,
+                        px((HEIGHT + MARGIN) * zoom),
+                        viewport.height,
+                    ),
                 ));
             }
         }
@@ -1169,7 +1180,8 @@ impl Workspace {
                             let steps = match event.delta {
                                 ScrollDelta::Pixels(delta) => f32::from(delta.y) / 100.,
                                 ScrollDelta::Lines(delta) => delta.y,
-                            };
+                            }
+                            .clamp(-1., 1.);
                             this.zoom_canvas(
                                 this.space().zoom * 1.25_f32.powf(steps),
                                 event.position,
