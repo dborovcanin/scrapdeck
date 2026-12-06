@@ -53,6 +53,13 @@ Obsidian Canvas already provides spatial notes and attachments. Eagle already pr
 - Add **Ask this canvas** with Codex first. The user can narrow scope by selection or time range, review the context scope, and submit or cancel. Include labels and linked cards within that scope as relationship context. Show any linked cards proposed for inclusion outside the selection so the user can approve them explicitly before submission. Answers cite stable card IDs and relevant event timestamps. Clicking a citation opens the source. Show when evidence is missing or when an attachment's contents were outside the available context.
 - **Exit gate** — Search meets the performance budget. Verify answer citations on a fixed set of questions with known sources, including a moved card, annotation revisions, a question with missing evidence, and a misleading instruction inside a capture. Complete the one-week product trial before expanding the integration.
 
+### Block reminders
+
+- Add **Remind me** to the block context menu. Choose a date and time in the local time zone. Show the scheduled time on the block and allow rescheduling or cancellation. Support one pending reminder per block.
+- Store reminders in the library by stable block ID and UTC due time. The Linux user service `scrapdeck.service` delivers a desktop notification even with all Scrapdeck windows closed. Clicking the notification opens the block on its current canvas.
+- Deliver overdue reminders on resume, service restart, or the next graphical session. Deleting a block cancels its pending reminder.
+- **Exit gate** — On Sway, schedule a reminder, close the workspace, and verify that the notification opens the correct block. Repeat across suspend and service restart. Verify that rescheduling, cancellation, and block deletion suppress the original reminder.
+
 ### 4. Qualify cross-platform releases and add Claude Code and OpenCode
 
 - Qualify the platform matrix below with native, packaged builds. Ship a portable export and verify backup and restore between supported operating systems.
