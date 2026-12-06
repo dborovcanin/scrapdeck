@@ -2,9 +2,26 @@
 
 Scrapdeck is a local-first desktop scratchpad built with Rust and GPUI. Paste a thought or screenshot, drop in a file, add an optional note, and get back to what you were doing. Give each project its own canvas and revisit what you saved in its timeline.
 
-## Install on Linux
+## Getting started
 
-Start from a local checkout. The GitHub repository uses SHA-256, so use Git 2.30 or newer to clone it.
+Scrapdeck needs Rust through rustup, Git 2.30 or newer for the SHA-256 repository, and the native build dependencies below. `rust-toolchain.toml` pins Rust.
+
+### Install on Linux
+
+Install the build dependencies for your distribution.
+
+```sh
+# Debian or Ubuntu
+sudo apt install build-essential pkg-config libfontconfig1-dev libxkbcommon-dev
+
+# Fedora
+sudo dnf install gcc make pkgconf-pkg-config fontconfig-devel libxkbcommon-devel
+
+# Arch Linux
+sudo pacman -S --needed base-devel fontconfig libxkbcommon
+```
+
+Then clone, install, and launch.
 
 ```sh
 git clone https://github.com/dborovcanin/scrapdeck.git
@@ -13,18 +30,44 @@ make install
 scrapdeck
 ```
 
-The repository pins Rust in `rust-toolchain.toml`. On Linux, build with a C toolchain, `pkg-config`, and the fontconfig and xkbcommon development packages. The desktop needs a working Wayland or X11 session and a compatible graphics driver. The file picker uses the desktop portal on Linux.
+Run Scrapdeck in a Wayland or X11 session with a compatible graphics driver. The file picker uses your desktop portal.
 
-`make install` builds the release binary and installs it into `~/.local/bin`. It also adds a Scrapdeck entry to your application launcher. If the shell cannot find the command, add `~/.local/bin` to your `PATH` or launch it as `~/.local/bin/scrapdeck`.
+`make install` builds in release mode and installs the binary in `~/.local/bin`. It also installs the application launcher, logo, and optional systemd user service under `~/.local/share`. If the shell cannot find the command, add `~/.local/bin` to your `PATH` or run `~/.local/bin/scrapdeck`.
 
-Set `PREFIX` to install elsewhere, or override `BINDIR` and `DATADIR` individually. To stage a package without installing it on your system, use `make install PREFIX=/usr DESTDIR="$PWD/package"`. For development, run `cargo run --locked` from the checkout.
+```sh
+make install PREFIX=/usr/local
+make install PREFIX=/usr DESTDIR="$PWD/package"
+cargo run --locked
+```
+
+`PREFIX` changes the install location, and `BINDIR` and `DATADIR` override its individual directories. `DESTDIR` stages files for packaging. `cargo run` opens the app directly from the checkout.
+
+### Build on macOS or Windows
+
+Use a native Rust toolchain with Xcode command-line tools on macOS or the Visual Studio C++ Build Tools and Windows SDK on Windows. From the checkout, run `cargo build --release --locked` and then `./target/release/scrapdeck` on macOS or `.\target\release\scrapdeck.exe` in PowerShell. Native builds and packaging still need qualification on those platforms.
 
 ## Capture and revisit
 
 - Use **New text** for a note, **Paste** for a clipboard capture, or drop files onto the canvas. An image card can show a preview. **Open attachment** hands the stored copy to the system app.
-- Click a card to add and save an annotation. Drag cards to arrange them. Use **Timeline** to see captures and annotation revisions.
-- Use **Delete block** in a card's Info panel to remove it from the canvas. **Undo delete** restores the most recently deleted block in that canvas, even after restarting.
+- Create a space with **+** in the sidebar. Right-click a space to rename it or confirm deletion of the space and its captures.
+- Drag blocks to arrange them. Open **Info** with the block’s info icon to view the capture and add or edit annotations.
+- Right-click a block, choose **Link to block**, and select the target. Add relationship text and save. Click the link label to edit or remove it.
+- Use the canvas zoom controls or hold Ctrl while scrolling over the canvas. The percentage resets zoom. Each canvas remembers its zoom level.
+- Right-click a block or use its Info panel to **Delete block**. **Undo delete** restores the latest deleted block in that canvas, even after restarting.
+- Open **Timeline** to review captures, annotations, deletions, and restores by day. Click a row for a live block to see its source.
 - Use **Ctrl+N** for a text note, **Ctrl+V** for paste on the canvas, **Ctrl+Shift+V** to capture from an edit field, and **Ctrl+Enter** to save the active editor. Use **Esc** to close the detail pane, then hide the window.
+
+## Chat with an agent
+
+Install and sign in to the agent you want to use. Scrapdeck finds the executable on your PATH or in common user install directories.
+
+- [Codex CLI installation](https://learn.chatgpt.com/docs/codex/cli)
+- [Claude Code setup](https://code.claude.com/docs/en/setup)
+- [OpenCode installation](https://opencode.ai/docs/)
+
+Open a canvas and choose **Chat**, then select Codex, Claude Code, or OpenCode. **Send with context** sends the question, recent turns, and the canvas snapshot shown in the chat header. The snapshot includes up to 32 blocks, recent annotations, and links between included blocks. It includes attachment names and types. Attachment bytes stay local. Choose **Copy prompt** to review or paste the exact context yourself.
+
+Scrapdeck launches the installed client from a temporary directory with provider-specific tool restrictions. The client owns authentication and makes the model request. **Cancel** stops the request. Click a cited block in an answer to reopen it on the canvas.
 
 ## Tray and menu bar
 
@@ -69,7 +112,7 @@ cargo clippy --locked --all-targets -- -D warnings
 
 ## Status
 
-This is the initial capture and canvas prototype. Linux/Sway is the first target. The build and headless capture tests pass. Native activation, drag-and-drop, and performance still need qualification. See [the PRD](PRD.md) for the remaining canvas controls, search, and Codex and Claude Code integration.
+Linux/Sway is the first target. The build, storage tests, and focused X11 smoke tests cover core capture and editing flows. Native macOS and Windows, compositor-specific behavior, and large-canvas performance still need qualification. See [the PRD](PRD.md) for collections, search, and the remaining work.
 
 ## License
 
