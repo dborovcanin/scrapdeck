@@ -129,6 +129,17 @@ impl UndoHistory {
             to.push(change);
         }
     }
+
+    /// Drops a step that could not be applied, so the steps behind it stay reachable.
+    fn discard(&mut self, space: Uuid, redo: bool) {
+        if let Some(steps) = self.0.get_mut(&space) {
+            if redo {
+                steps.redo.pop();
+            } else {
+                steps.undo.pop();
+            }
+        }
+    }
 }
 
 impl Workspace {
@@ -195,7 +206,19 @@ impl Workspace {
                             this.undo.record(canvas, change);
                         }
                     }
-                    Err(error) => this.report(true, format!("{error:#}"), cx),
+                    Err(error) => {
+                        let message = match replay {
+                            Some(redo) => {
+                                this.undo.discard(canvas, redo);
+                                let action = if redo { "redo" } else { "undo" };
+                                format!(
+                                    "Could not {action} this step, so it was skipped: {error:#}"
+                                )
+                            }
+                            None => format!("{error:#}"),
+                        };
+                        this.report(true, message, cx);
+                    }
                 }
             });
         })
@@ -394,9 +417,10 @@ mod tests {
                             anyhow::Ok(())
                         })??;
                         settle(cx).await;
+                        // A step that cannot apply is dropped instead of blocking older steps.
                         window.update(cx, |view, _, _| {
                             anyhow::ensure!(!view.changing_deletion);
-                            anyhow::ensure!(matches!(view.undo.next(space.id, false), Some(super::Change::Delete(ids)) if ids == [missing]));
+                            anyhow::ensure!(!matches!(view.undo.next(space.id, false), Some(super::Change::Delete(ids)) if ids == [missing]));
                             anyhow::ensure!(view.undo.next(space.id, true).is_none());
                             anyhow::Ok(())
                         })??;
