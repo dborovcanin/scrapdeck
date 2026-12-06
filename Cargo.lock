@@ -5664,11 +5664,13 @@ dependencies = [
  "anyhow",
  "directories",
  "libc",
+ "png",
  "rusqlite",
  "serde",
  "serde_json",
  "tempfile",
  "url",
+ "x11rb",
 ]
 
 [[package]]

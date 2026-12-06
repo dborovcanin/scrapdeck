@@ -1,4 +1,10 @@
 #[cfg(target_os = "linux")]
+mod backend;
+#[cfg(target_os = "linux")]
+mod history;
+#[cfg(target_os = "linux")]
+mod picture;
+#[cfg(target_os = "linux")]
 mod service;
 
 #[cfg(target_os = "linux")]

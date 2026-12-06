@@ -48,7 +48,7 @@ Use a native Rust toolchain with Xcode command-line tools on macOS or the Visual
 
 ## Clipboard history on Linux
 
-Install `wl-clipboard` using your distribution's package manager. The capture service uses it to watch the regular clipboard on Sway and other Wayland compositors with clipboard data-control support. Start it explicitly from your Wayland session to begin recording. It works with the desktop app closed.
+Install `wl-clipboard` for Wayland or `xclip` for X11 using your distribution's package manager. Wayland requires clipboard data-control support, as provided by Sway. X11 uses XFixes selection events. Scrapdeck uses Wayland when both are available. Start the capture service explicitly from your graphical session to begin recording. It works with the desktop app closed.
 
 ```sh
 make install-capture        # or use make install to install both components
@@ -59,13 +59,13 @@ To run it as a user service instead:
 
 ```sh
 systemctl --user daemon-reload
-systemctl --user import-environment WAYLAND_DISPLAY
+systemctl --user import-environment WAYLAND_DISPLAY  # use DISPLAY in a native X11 session
 systemctl --user start scrapdeck-capture.service
 ```
 
-Use **Clipboard history** in Scrapdeck to search saved items, copy one back to the clipboard, or delete it. **Save** adds the item to the active space. Pasted absolute paths and local file URLs for existing regular files are imported as attachments. When saving a file entry from history, Scrapdeck copies the file at that point. The resulting block survives removal of both the source file and the history entry.
+Open **Clipboard history** with **Ctrl+Shift+H** or run `scrapdeck --history` from a desktop shortcut. Search, use the arrow keys to select a result, and press **Enter** to copy it. The selected image shows a thumbnail. Choose a canvas in **Save to**, then click **Save** on an item. Images and paths to existing local files are imported as attachments. The resulting block survives deletion of the source file or history entry.
 
-The service stores text, links, and file paths. It accepts up to 1 MiB per item and retains up to 1,000 entries within a 32 MiB text and search-index budget. It skips entries marked sensitive by the clipboard producer. Unmarked clipboard content may be saved. **Pause** persists across restarts. **Clear** deletes saved history. The history database lives in `$XDG_DATA_HOME/scrapdeck-capture` (default `~/.local/share/scrapdeck-capture`). Raw history is outside the canvas chat context.
+The service stores text, links, file paths, and the original bytes of PNG clipboard images. It caps individual text items at 1 MiB and PNGs at 16 MiB and 16 megapixels. Up to 1,000 entries share a 32 MiB text and search-index budget and a 128 MiB budget for images and thumbnails. The service skips clipboard offers carrying a supported sensitive hint. Unmarked clipboard content may be saved. **Pause** persists across restarts. **Clear** deletes saved history. The history database lives in `$XDG_DATA_HOME/scrapdeck-capture` (default `~/.local/share/scrapdeck-capture`). Raw history is outside the canvas chat context.
 
 ### CLI and Rofi
 
@@ -82,7 +82,9 @@ scrapdeck-capture clear
 rofi -show clipboard -modes 'clipboard:scrapdeck-capture'
 ```
 
-The CLI uses a Unix socket at `$XDG_RUNTIME_DIR/scrapdeck-capture/history.sock`. Clients send one newline-terminated UTF-8 JSON request per connection and receive one newline-terminated JSON reply. Every request includes `"version":1` and an `"op"` value. Operations are `status`, `list` (optional `query` and `before`), `get`, `restore`, `delete` (each takes `id`), `pause`, `resume`, and `clear`. For example, `{"version":1,"op":"list","query":"notes"}` returns a page with `entries`, `recording`, and `next_before`. Reuse `next_before` as `before` to continue the same search. Entries expose `id`, Unix seconds in `captured_at`, `kind`, and `preview`. A `get` reply includes the full `text`.
+The CLI uses a Unix socket at `$XDG_RUNTIME_DIR/scrapdeck-capture/history.sock`. Clients send one newline-terminated UTF-8 JSON request per connection and receive one newline-terminated JSON reply. Every request includes `"version":1` and an `"op"` value. Operations are `status`, `list` (optional `query` and `before`), `get`, `restore`, `delete` (each takes `id`), `pause`, `resume`, and `clear`. For example, `{"version":1,"op":"list","query":"notes"}` returns a page with `entries`, `recording`, and `next_before`. Reuse `next_before` as `before` to continue the same search. Entries expose `id`, Unix seconds in `captured_at`, `kind`, and `preview`. A `get` reply includes the full `text` for text, links, and file paths. For images, `get` returns a JSON header such as `{"result":"png","bytes":1234}` followed by exactly that many raw PNG bytes. `thumbnail` takes the same `id` and returns a small PNG in the same format.
+
+Scripts and local agents can use `list` to find relevant entries and `get ID` to retrieve one selected item. The CLI writes raw UTF-8 or PNG to stdout, so an image can be exported with `scrapdeck-capture get ID > capture.png`. Canvas chat continues to use the canvas context described below.
 
 ## Capture and revisit
 
@@ -120,6 +122,7 @@ After installing, this Sway binding opens Scrapdeck or summons its existing wind
 ```sway
 for_window [app_id="^scrapdeck$"] floating enable
 bindsym $mod+Shift+b exec scrapdeck
+bindsym $mod+Shift+h exec scrapdeck --history
 ```
 
 ### Optional desktop service

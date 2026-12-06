@@ -1,8 +1,9 @@
+use crate::{Command, MAX_IMAGE_BYTES, MAX_TEXT_BYTES, Reply, Request, VERSION};
 use anyhow::{Context, Result, bail, ensure};
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use std::{
     fs,
-    io::{BufRead, BufReader, Read as _, Write},
+    io::{BufRead, BufReader, Read, Write},
     os::unix::{
         fs::{DirBuilderExt, MetadataExt},
         net::UnixStream,
@@ -11,93 +12,8 @@ use std::{
     time::Duration,
 };
 
-pub const VERSION: u32 = 1;
-pub const PAGE_SIZE: usize = 50;
-pub const MAX_TEXT_BYTES: usize = 1024 * 1024;
 // JSON can use six bytes for a single control character.
 const MAX_FRAME_BYTES: usize = 6 * MAX_TEXT_BYTES + 4096;
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct Request {
-    pub version: u32,
-    #[serde(flatten)]
-    pub command: Command,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(tag = "op", rename_all = "snake_case")]
-pub enum Command {
-    Status,
-    List {
-        #[serde(default)]
-        query: String,
-        before: Option<i64>,
-    },
-    Get {
-        id: i64,
-    },
-    Restore {
-        id: i64,
-    },
-    Delete {
-        id: i64,
-    },
-    Pause,
-    Resume,
-    Clear,
-    #[doc(hidden)]
-    Ingest {
-        generation: u64,
-        text: String,
-    },
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct Entry {
-    pub id: i64,
-    pub captured_at: i64,
-    pub kind: Kind,
-    pub preview: String,
-}
-
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Kind {
-    Text,
-    Link,
-    File,
-}
-
-impl Kind {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Text => "Text",
-            Self::Link => "Link",
-            Self::File => "File",
-        }
-    }
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-#[serde(tag = "result", rename_all = "snake_case")]
-pub enum Reply {
-    Status {
-        recording: bool,
-        generation: u64,
-    },
-    Page {
-        entries: Vec<Entry>,
-        next_before: Option<i64>,
-        recording: bool,
-    },
-    Text {
-        text: String,
-    },
-    Ok,
-    Error {
-        message: String,
-    },
-}
 
 pub fn socket_directory() -> Result<PathBuf> {
     let runtime = std::env::var_os("XDG_RUNTIME_DIR").context("XDG_RUNTIME_DIR is not set")?;
@@ -120,6 +36,12 @@ pub fn socket_directory() -> Result<PathBuf> {
 }
 
 pub fn request(command: Command) -> Result<Reply> {
+    let (reply, _) = exchange(command, &[])?;
+    Ok(reply)
+}
+
+/// Binary image bytes follow the JSON header on the same connection.
+pub fn exchange(command: Command, payload: &[u8]) -> Result<(Reply, Vec<u8>)> {
     let address = socket_directory()?.join("history.sock");
     let mut stream = UnixStream::connect(address).context("Clipboard service unavailable")?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
@@ -131,15 +53,30 @@ pub fn request(command: Command) -> Result<Reply> {
             command,
         },
     )?;
-    match read_frame(&stream)? {
+    stream.write_all(payload)?;
+    let mut reader = BufReader::new(stream);
+    let reply: Reply = read_frame(&mut reader)?;
+    let bytes = match &reply {
         Reply::Error { message } => bail!("{message}"),
-        reply => Ok(reply),
-    }
+        Reply::Png { bytes } => read_payload(&mut reader, *bytes)?,
+        _ => Vec::new(),
+    };
+    Ok((reply, bytes))
 }
 
-pub fn read_frame<T: serde::de::DeserializeOwned>(stream: &UnixStream) -> Result<T> {
+pub fn read_payload(reader: &mut impl Read, length: usize) -> Result<Vec<u8>> {
+    ensure!(
+        length > 0 && length <= MAX_IMAGE_BYTES,
+        "Invalid clipboard image size"
+    );
+    let mut payload = vec![0; length];
+    reader.read_exact(&mut payload)?;
+    Ok(payload)
+}
+
+pub fn read_frame<T: serde::de::DeserializeOwned>(reader: &mut impl BufRead) -> Result<T> {
     let mut frame = Vec::new();
-    BufReader::new(stream)
+    reader
         .take((MAX_FRAME_BYTES + 1) as u64)
         .read_until(b'\n', &mut frame)?;
     ensure!(
@@ -150,13 +87,13 @@ pub fn read_frame<T: serde::de::DeserializeOwned>(stream: &UnixStream) -> Result
     serde_json::from_slice(&frame).map_err(|_| anyhow::anyhow!("Invalid clipboard message"))
 }
 
-pub fn write_frame(stream: &mut UnixStream, message: &impl Serialize) -> Result<()> {
+pub fn write_frame(writer: &mut impl Write, message: &impl Serialize) -> Result<()> {
     let mut frame = serde_json::to_vec(message)?;
     ensure!(
         frame.len() < MAX_FRAME_BYTES,
         "Clipboard message is too large"
     );
     frame.push(b'\n');
-    stream.write_all(&frame)?;
+    writer.write_all(&frame)?;
     Ok(())
 }

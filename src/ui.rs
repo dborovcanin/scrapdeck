@@ -24,7 +24,10 @@ const WIDTH: f32 = 214.;
 const HEIGHT: f32 = 166.;
 const MARGIN: f32 = 23.;
 
-actions!(scrapdeck, [CaptureClipboard, Compose, Submit, Dismiss]);
+actions!(
+    scrapdeck,
+    [CaptureClipboard, Compose, Submit, Dismiss, OpenHistory]
+);
 
 pub fn bind_keys(cx: &mut App) {
     let (paste, force_paste, compose, submit) = if cfg!(target_os = "macos") {
@@ -32,6 +35,12 @@ pub fn bind_keys(cx: &mut App) {
     } else {
         ("ctrl-v", "ctrl-shift-v", "ctrl-n", "ctrl-enter")
     };
+    #[cfg(target_os = "linux")]
+    cx.bind_keys([KeyBinding::new(
+        "ctrl-shift-h",
+        OpenHistory,
+        Some("Scrapdeck"),
+    )]);
     cx.bind_keys([
         KeyBinding::new(paste, CaptureClipboard, Some("ScrapdeckCanvas")),
         KeyBinding::new(force_paste, CaptureClipboard, Some("Scrapdeck")),
@@ -249,6 +258,11 @@ impl Workspace {
             timeline_generation: 0,
             status: None,
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn open_clipboard_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_history(window, cx);
     }
 
     fn space(&self) -> &Space {
@@ -1847,6 +1861,14 @@ impl Render for Workspace {
         let timeline = self.timeline.is_some();
         div()
             .id("workspace")
+            .when(cfg!(target_os = "linux"), |div| {
+                #[cfg(target_os = "linux")]
+                let div =
+                    div.on_action(cx.listener(|this, _: &OpenHistory, window, cx| {
+                        this.open_history(window, cx)
+                    }));
+                div
+            })
             .on_drop(cx.listener(|this, moving: &MoveCard, window, cx| {
                 this.finish_drag(moving, window, cx);
             }))

@@ -18,22 +18,24 @@ fn main() {
 
 fn run() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
-    let service = match args.next() {
-        None => false,
+    let (service, history) = match args.next() {
+        None => (false, false),
         Some(arg) if arg == "--service" && args.next().is_none() => {
             anyhow::ensure!(
                 cfg!(target_os = "linux"),
                 "Desktop service mode requires Linux"
             );
-            true
+            (true, false)
         }
+        #[cfg(target_os = "linux")]
+        Some(arg) if arg == "--history" && args.next().is_none() => (false, true),
         Some(arg) if (arg == "-h" || arg == "--help") && args.next().is_none() => {
             println!(
-                "Usage: scrapdeck [--service]\n\n  --service  Wait for activation in the background (Linux)"
+                "Usage: scrapdeck [--service | --history]\n\n  --service  Wait for activation in the background (Linux)\n  --history  Open clipboard history (Linux)"
             );
             return Ok(());
         }
-        _ => anyhow::bail!("Usage: scrapdeck [--service]"),
+        _ => anyhow::bail!("Usage: scrapdeck [--service | --history]"),
     };
     let root = match std::env::var_os("SCRAPDECK_DATA_DIR") {
         Some(path) => std::path::absolute(PathBuf::from(path))?,
@@ -51,7 +53,7 @@ fn run() -> Result<()> {
     match lock.try_lock() {
         Ok(()) => {}
         Err(std::fs::TryLockError::WouldBlock) if service => return Ok(()),
-        Err(std::fs::TryLockError::WouldBlock) => return summon(&root),
+        Err(std::fs::TryLockError::WouldBlock) => return summon(&root, history),
         Err(error) => return Err(error.into()),
     }
 
@@ -85,7 +87,7 @@ fn run() -> Result<()> {
         preference.apply(cx.window_appearance(), cx);
         ui::bind_keys(cx);
         if !service {
-            if let Err(error) = open_workspace(&store, cx) {
+            if let Err(error) = open_requested_view(&store, history, cx) {
                 error_slot.replace(Some(error));
                 cx.quit();
                 return;
@@ -101,8 +103,8 @@ fn run() -> Result<()> {
         if let Some(signals) = signals {
             let store = store.clone();
             cx.spawn(async move |cx| {
-                while signals.recv().await.is_ok() {
-                    let result = cx.update(|cx| activate_workspace(&store, cx));
+                while let Ok(history) = signals.recv().await {
+                    let result = cx.update(|cx| open_requested_view(&store, history, cx));
                     if let Err(error) = result {
                         eprintln!("Scrapdeck: activation failed: {error:#}");
                     }
@@ -134,6 +136,28 @@ fn run() -> Result<()> {
         Some(error) => Err(error),
         None => Ok(()),
     }
+}
+
+fn open_requested_view(store: &store::Store, history: bool, cx: &mut App) -> Result<()> {
+    activate_workspace(store, cx)?;
+    #[cfg(target_os = "linux")]
+    if history
+        && let Some(window) = cx
+            .windows()
+            .first()
+            .and_then(|window| window.downcast::<gpui_component::Root>())
+    {
+        window.update(cx, |root, window, cx| {
+            if let Ok(workspace) = root.view().clone().downcast::<ui::Workspace>() {
+                workspace.update(cx, |workspace, cx| {
+                    workspace.open_clipboard_history(window, cx)
+                });
+            }
+        })?;
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = history;
+    Ok(())
 }
 
 #[cfg(any(unix, target_os = "windows"))]
@@ -211,8 +235,8 @@ fn open_workspace(store: &store::Store, cx: &mut App) -> Result<()> {
 }
 
 #[cfg(unix)]
-fn listen(root: &std::path::Path) -> Result<(Socket, async_channel::Receiver<()>)> {
-    use std::os::unix::net::UnixListener;
+fn listen(root: &std::path::Path) -> Result<(Socket, async_channel::Receiver<bool>)> {
+    use std::{io::Read as _, os::unix::net::UnixListener, time::Duration};
     let path = root.join("scrapdeck.sock");
     match std::fs::symlink_metadata(&path) {
         Ok(metadata) => {
@@ -229,11 +253,14 @@ fn listen(root: &std::path::Path) -> Result<(Socket, async_channel::Receiver<()>
     }
     let listener =
         UnixListener::bind(&path).with_context(|| format!("Binding {}", path.display()))?;
-    let (sender, receiver) = async_channel::bounded(1);
+    let (sender, receiver) = async_channel::bounded(4);
     std::thread::spawn(move || {
-        while listener.accept().is_ok() {
+        while let Ok((mut connection, _)) = listener.accept() {
+            let mut byte = [0];
+            let _ = connection.set_read_timeout(Some(Duration::from_millis(100)));
+            let history = connection.read_exact(&mut byte).is_ok() && byte == *b"H";
             if matches!(
-                sender.try_send(()),
+                sender.try_send(history),
                 Err(async_channel::TrySendError::Closed(_))
             ) {
                 break;
@@ -254,11 +281,14 @@ impl Drop for Socket {
 }
 
 #[cfg(unix)]
-fn summon(root: &std::path::Path) -> Result<()> {
-    use std::{os::unix::net::UnixStream, time::Duration};
+fn summon(root: &std::path::Path, history: bool) -> Result<()> {
+    use std::{io::Write as _, os::unix::net::UnixStream, time::Duration};
     let socket = root.join("scrapdeck.sock");
     for _ in 0..30 {
-        if UnixStream::connect(&socket).is_ok() {
+        if let Ok(mut connection) = UnixStream::connect(&socket) {
+            if history {
+                connection.write_all(b"H")?;
+            }
             return Ok(());
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -269,7 +299,7 @@ fn summon(root: &std::path::Path) -> Result<()> {
 }
 
 #[cfg(not(unix))]
-fn summon(_: &std::path::Path) -> Result<()> {
+fn summon(_: &std::path::Path, _: bool) -> Result<()> {
     anyhow::bail!("Scrapdeck is already running.")
 }
 

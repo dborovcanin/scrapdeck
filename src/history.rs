@@ -1,18 +1,42 @@
-use super::{Panel, Workspace, button, clipboard_text};
+use super::{Capture, Panel, Workspace, button, clipboard_text};
 use chrono::{DateTime, Local, Utc};
 use gpui::prelude::*;
 use gpui::*;
 use gpui_component::{
-    ActiveTheme as _,
+    ActiveTheme as _, IndexPath,
     input::{Input, InputEvent, InputState},
+    searchable_list::SearchableListItem,
+    select::{Select, SelectState},
 };
-use scrapdeck_capture::{Command, Entry, Reply, request};
-use std::time::Duration;
+use scrapdeck_capture::{Command, Entry, Kind, Reply, exchange, request};
+use std::{sync::Arc, time::Duration};
+use uuid::Uuid;
+
+#[derive(Clone)]
+struct Destination {
+    id: Uuid,
+    name: SharedString,
+}
+
+impl SearchableListItem for Destination {
+    type Value = Uuid;
+
+    fn title(&self) -> SharedString {
+        self.name.clone()
+    }
+    fn value(&self) -> &Uuid {
+        &self.id
+    }
+}
 
 pub(super) struct HistoryView {
     pub(super) open: bool,
     query: Entity<InputState>,
     entries: Vec<Entry>,
+    selected: usize,
+    thumbnail: Option<(i64, Arc<Image>)>,
+    thumbnail_generation: u64,
+    destination: Entity<SelectState<Vec<Destination>>>,
     next: Option<i64>,
     recording: Option<bool>,
     generation: u64,
@@ -37,6 +61,11 @@ impl HistoryView {
             open: false,
             query,
             entries: Vec::new(),
+            selected: 0,
+            thumbnail: None,
+            thumbnail_generation: 0,
+            destination: cx
+                .new(|cx| SelectState::new(Vec::new(), None, window, cx).searchable(true)),
             next: None,
             recording: None,
             generation: 0,
@@ -51,6 +80,21 @@ impl HistoryView {
 
 impl Workspace {
     pub(super) fn open_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.history.open {
+            let destinations = self
+                .spaces
+                .iter()
+                .map(|space| Destination {
+                    id: space.id,
+                    name: space.name.clone().into(),
+                })
+                .collect();
+            let active = self.active;
+            self.history.destination.update(cx, |picker, cx| {
+                picker.set_items(destinations, window, cx);
+                picker.set_selected_index(Some(IndexPath::default().row(active)), window, cx);
+            });
+        }
         self.history.open = true;
         self.history.message = None;
         self.history
@@ -63,6 +107,8 @@ impl Workspace {
         self.history.open = false;
         self.history.generation += 1;
         self.history.entries.clear();
+        self.history.thumbnail = None;
+        self.history.thumbnail_generation += 1;
         self.history.clear_confirmation = false;
         self.focus.focus(window, cx);
         cx.notify();
@@ -81,6 +127,9 @@ impl Workspace {
         if before.is_none() {
             self.history.next = None;
             self.history.entries.clear();
+            self.history.selected = 0;
+            self.history.thumbnail = None;
+            self.history.thumbnail_generation += 1;
             self.history.scroll.set_offset(point(px(0.), px(0.)));
         }
         let query = self.history.query.read(cx).value().to_string();
@@ -98,7 +147,7 @@ impl Workspace {
             let result = cx
                 .background_spawn(async move { request(Command::List { query, before }) })
                 .await;
-            let _ = this.update_in(cx, |this, _, cx| {
+            let _ = this.update_in(cx, |this, window, cx| {
                 let history = &mut this.history;
                 if history.generation != generation {
                     return;
@@ -126,11 +175,65 @@ impl Workspace {
                         history.message = Some((true, error.to_string()));
                     }
                 }
+                if before.is_none() {
+                    this.load_thumbnail(window, cx);
+                }
                 cx.notify();
             });
         })
         .detach();
         cx.notify();
+    }
+
+    fn load_thumbnail(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.history.thumbnail_generation += 1;
+        self.history.thumbnail = None;
+        let generation = self.history.thumbnail_generation;
+        let Some(entry) = self
+            .history
+            .entries
+            .get(self.history.selected)
+            .filter(|entry| matches!(entry.kind, Kind::Image))
+        else {
+            return;
+        };
+        let id = entry.id;
+        let task = cx.background_spawn(async move {
+            let (reply, bytes) = exchange(Command::Thumbnail { id }, &[]).ok()?;
+            matches!(reply, Reply::Png { .. })
+                .then(|| Arc::new(Image::from_bytes(ImageFormat::Png, bytes)))
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let image = task.await;
+            let _ = this.update_in(cx, |this, _, cx| {
+                if this.history.thumbnail_generation == generation {
+                    this.history.thumbnail = image.map(|image| (id, image));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn move_history_selection(&mut self, down: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let selected = self.history.selected;
+        if down && selected + 1 >= self.history.entries.len() {
+            if let Some(before) = self.history.next.filter(|_| !self.history.busy) {
+                self.load_history(Some(before), Duration::ZERO, window, cx);
+            }
+            return;
+        }
+        let next = if down {
+            selected + 1
+        } else {
+            selected.saturating_sub(1)
+        };
+        if next != selected {
+            self.history.selected = next;
+            self.history.scroll.scroll_to_item(next);
+            self.load_thumbnail(window, cx);
+            cx.notify();
+        }
     }
 
     fn change_history(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
@@ -168,10 +271,20 @@ impl Workspace {
             return;
         }
         self.history.changing = true;
-        let space = self.space().id;
+        let space = self
+            .history
+            .destination
+            .read(cx)
+            .selected_value()
+            .copied()
+            .unwrap_or(self.space().id);
         let task = cx.background_spawn(async move {
-            match request(Command::Get { id })? {
-                Reply::Text { text } => Ok(clipboard_text(text)),
+            match exchange(Command::Get { id }, &[])? {
+                (Reply::Text { text }, _) => Ok(clipboard_text(text)),
+                (Reply::Png { .. }, bytes) => Ok(vec![Capture::Image(Image::from_bytes(
+                    ImageFormat::Png,
+                    bytes,
+                ))]),
                 _ => anyhow::bail!("Unexpected response from clipboard service"),
             }
         });
@@ -183,6 +296,9 @@ impl Workspace {
                     Ok(entries) => {
                         if let Some(index) = this.spaces.iter().position(|item| item.id == space) {
                             if this.capture(index, Utc::now(), entries, None, window, cx) {
+                                if index != this.active && !this.chat.read(cx).is_running() {
+                                    this.switch(index, window, cx);
+                                }
                                 this.chat_open = false;
                                 this.timeline = None;
                                 this.timeline_generation += 1;
@@ -211,6 +327,34 @@ impl Workspace {
         div()
             .id("clipboard-history")
             .key_context("Scrapdeck")
+            .on_action(
+                cx.listener(|this, _: &super::OpenHistory, window, cx| {
+                    this.open_history(window, cx)
+                }),
+            )
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if !this
+                    .history
+                    .query
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window)
+                    || event.keystroke.modifiers.modified()
+                {
+                    return;
+                }
+                match event.keystroke.key.as_str() {
+                    "down" => this.move_history_selection(true, window, cx),
+                    "up" => this.move_history_selection(false, window, cx),
+                    "enter" => {
+                        if let Some(entry) = this.history.entries.get(this.history.selected) {
+                            this.change_history(Command::Restore { id: entry.id }, window, cx);
+                        }
+                    }
+                    _ => return,
+                }
+                cx.stop_propagation();
+            }))
             .on_action(
                 cx.listener(|this, _: &super::Dismiss, window, cx| this.close_history(window, cx)),
             )
@@ -360,7 +504,7 @@ impl Workspace {
                                 .child(if history.busy {
                                     "Loading history…"
                                 } else if history.recording.is_none() {
-                                    "Start scrapdeck-capture serve in your Wayland session."
+                                    "Start scrapdeck-capture serve in your graphical session."
                                 } else if history.query.read(cx).value().trim().is_empty() {
                                     "No saved clipboard items yet."
                                 } else {
@@ -368,7 +512,7 @@ impl Workspace {
                                 }),
                         )
                     })
-                    .children(history.entries.iter().map(|entry| {
+                    .children(history.entries.iter().enumerate().map(|(index, entry)| {
                         let id = entry.id;
                         let date = DateTime::from_timestamp(entry.captured_at, 0)
                             .map(|at| at.with_timezone(&Local).format("%b %d · %H:%M").to_string())
@@ -381,6 +525,19 @@ impl Workspace {
                             .rounded_md()
                             .p_3()
                             .bg(colors.secondary)
+                            .border_1()
+                            .border_color(if history.selected == index {
+                                colors.primary
+                            } else {
+                                colors.secondary
+                            })
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if this.history.selected != index {
+                                    this.history.selected = index;
+                                    this.load_thumbnail(window, cx);
+                                    cx.notify();
+                                }
+                            }))
                             .child(
                                 div()
                                     .min_w_0()
@@ -408,7 +565,21 @@ impl Workspace {
                                                     .child(date),
                                             ),
                                     )
-                                    .child(div().truncate().child(entry.preview.clone())),
+                                    .child(div().truncate().child(entry.preview.clone()))
+                                    .when_some(
+                                        history
+                                            .thumbnail
+                                            .as_ref()
+                                            .filter(|(entry_id, _)| *entry_id == id),
+                                        |row, (_, image)| {
+                                            row.child(
+                                                img(image.clone())
+                                                    .w(px(144.))
+                                                    .h(px(96.))
+                                                    .object_fit(ObjectFit::Contain),
+                                            )
+                                        },
+                                    ),
                             )
                             .child(
                                 button(cx, "copy-entry", "Copy", false).on_click(cx.listener(
@@ -446,7 +617,16 @@ impl Workspace {
                     .border_color(colors.border)
                     .text_sm()
                     .text_color(colors.muted_foreground)
-                    .child(format!("Save adds a block to {}", self.space().name)),
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child("Save to")
+                    .child(
+                        Select::new(&history.destination)
+                            .w(px(230.))
+                            .accessibility_label("Canvas destination"),
+                    )
+                    .child(div().ml_auto().child("↑ ↓ Select · Enter Copy")),
             )
     }
 }
