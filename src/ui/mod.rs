@@ -15,6 +15,7 @@ pub mod reminder;
 mod resize;
 mod search;
 mod selection;
+mod toolbar;
 mod undo;
 mod writer;
 
@@ -281,7 +282,7 @@ impl Render for DragPreview {
                 })
                 .when_some(self.face.as_ref(), |clip, (card, preview)| {
                     clip.child(
-                        card_face(card, preview.clone(), self.selected, self.zoom, cx)
+                        card_face(card, preview.clone(), self.selected, false, self.zoom, cx)
                             .absolute()
                             .left(position.x)
                             .top(position.y),
@@ -1640,31 +1641,30 @@ impl Workspace {
         let id = space.id;
         let bounds = self.viewport.get();
         if let Some(first) = space.cards.first() {
-            let mut min = point(first.x, first.y);
-            let mut max = point(first.x + first.width, first.y + first.height);
-            for card in &space.cards {
-                min = point(min.x.min(card.x), min.y.min(card.y));
-                max = point(
-                    max.x.max(card.x + card.width),
-                    max.y.max(card.y + card.height),
-                );
-            }
-            let zoom = ((f32::from(bounds.size.width) - 2. * MARGIN) / (max.x - min.x))
-                .min((f32::from(bounds.size.height) - 2. * MARGIN) / (max.y - min.y))
-                .clamp(MIN_ZOOM, 1.);
-            let center = point(px((min.x + max.x) / 2.), px((min.y + max.y) / 2.));
-            let anchor = bounds.center();
-            self.zoom_canvas(zoom, anchor, cx);
-            self.view_offsets.insert(
-                self.space().id,
-                anchor - bounds.origin - center * self.space().zoom,
-            );
+            let area = space.cards.iter().fold(card_bounds(first), |area, card| {
+                area.union(&card_bounds(card))
+            });
+            self.fit_area(area, 1., cx);
         } else {
             let anchor = bounds.center();
             self.zoom_canvas(1., anchor, cx);
             self.view_offsets.remove(&id);
         }
         cx.notify();
+    }
+
+    /// Zooms, up to `max_zoom`, and pans so a canvas area fills the view.
+    fn fit_area(&mut self, area: Bounds<Pixels>, max_zoom: f32, cx: &mut Context<Self>) {
+        let bounds = self.viewport.get();
+        let zoom = ((bounds.size.width - px(2. * MARGIN)) / area.size.width)
+            .min((bounds.size.height - px(2. * MARGIN)) / area.size.height)
+            .clamp(MIN_ZOOM, max_zoom);
+        let anchor = bounds.center();
+        self.zoom_canvas(zoom, anchor, cx);
+        self.view_offsets.insert(
+            self.space().id,
+            anchor - bounds.origin - area.center() * self.space().zoom,
+        );
     }
 
     fn toggle_pan(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1841,7 +1841,21 @@ impl Workspace {
                 if this.pan.is_some() || cx.has_active_drag() {
                     return;
                 }
-                if event.modifiers.control || event.modifiers.platform {
+                let zooming = event.modifiers.control || event.modifiers.platform;
+                // The one selected text block scrolls its own text instead of the canvas.
+                if !zooming
+                    && this.space().zoom >= DETAIL_ZOOM
+                    && let &[id] = this.selected.as_slice()
+                    && this.card_at(event.position) == Some(id)
+                    && this
+                        .space()
+                        .cards
+                        .iter()
+                        .any(|card| card.id == id && matches!(card.content, Content::Text { .. }))
+                {
+                    return;
+                }
+                if zooming {
                     let steps = match event.delta {
                         ScrollDelta::Pixels(delta) => f32::from(delta.y) / 100.,
                         ScrollDelta::Lines(delta) => delta.y,
@@ -1948,7 +1962,18 @@ impl Workspace {
                     }))
                 },
             )
+            .when(zoom >= CONTROLS_ZOOM, |board| {
+                board.children(space.cards.iter().filter_map(|card| {
+                    let position = offset
+                        + (point(px(card.x), px(card.y)) + self.group_offset(card.id, cx)) * zoom;
+                    let dragged = cx.has_active_drag() && self.dragged_card.get() == Some(card.id);
+                    (in_view(position, card_size(card, zoom)) && !dragged)
+                        .then(|| image_caption(card, self.preview_path(card), position, zoom, cx))
+                        .flatten()
+                }))
+            })
             .child(labels)
+            .children(self.block_toolbar(cx))
             .children(self.render_box(cx))
             .children(waiting.filter_map(|(owner, id, position)| {
                 let position = offset + *position * zoom;
@@ -2234,7 +2259,8 @@ impl Workspace {
         let link_workspace = workspace.clone();
         let source = self.dragged_card.clone();
         let viewport = self.viewport.clone();
-        card_face(card, self.preview_path(card), selected, zoom, cx)
+        let focused = self.selected == [id] && self.resizing.is_none();
+        card_face(card, self.preview_path(card), selected, focused, zoom, cx)
             .id(SharedString::from(id.to_string()))
             .absolute()
             .top(position.y)
@@ -2280,28 +2306,6 @@ impl Workspace {
                         Some((id, event.position - this.viewport.get().origin - position));
                 }),
             )
-            .when(zoom >= CONTROLS_ZOOM, |tile| {
-                tile.child(
-                    div()
-                        .absolute()
-                        .top(px(5. * zoom))
-                        .right(px(5. * zoom))
-                        .child(
-                            Button::new("block-info")
-                                .ghost()
-                                .small()
-                                .size(px((24. * zoom).max(14.)))
-                                .p_0()
-                                .icon(IconName::Info)
-                                .accessibility_label("Block info")
-                                .tooltip("Block info")
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    this.set_panel(Panel::Card(id), window, cx);
-                                })),
-                        ),
-                )
-            })
             .when(zoom >= CONTROLS_ZOOM && !self.pan_mode, |tile| {
                 tile.children(self.resize_handles(card, cx))
             })
@@ -3370,7 +3374,41 @@ fn card_size(card: &Card, zoom: f32) -> Size<Pixels> {
     size(px(card.width * zoom), px(card.height * zoom))
 }
 
-fn card_face(card: &Card, preview: Option<PathBuf>, selected: bool, zoom: f32, cx: &App) -> Div {
+/// The name of an image, above its block like a file's name on a canvas of cards.
+fn image_caption(
+    card: &Card,
+    preview: Option<PathBuf>,
+    position: Point<Pixels>,
+    zoom: f32,
+    cx: &App,
+) -> Option<Div> {
+    let Content::File { name, .. } = &card.content else {
+        return None;
+    };
+    preview.filter(|_| zoom >= DETAIL_ZOOM)?;
+    Some(
+        div()
+            .absolute()
+            .left(position.x)
+            .top(position.y - px(22.))
+            .w(px(card.width * zoom))
+            .h(px(20.))
+            .truncate()
+            .text_sm()
+            .text_color(cx.theme().colors.muted_foreground)
+            .child(name.clone()),
+    )
+}
+
+/// A block's face. A `focused` text block scrolls through all of its text.
+fn card_face(
+    card: &Card,
+    preview: Option<PathBuf>,
+    selected: bool,
+    focused: bool,
+    zoom: f32,
+    cx: &App,
+) -> Div {
     let colors = cx.theme().colors;
     let face = div()
         .text_color(colors.foreground)
@@ -3380,17 +3418,22 @@ fn card_face(card: &Card, preview: Option<PathBuf>, selected: bool, zoom: f32, c
         .flex_col()
         .gap(px(8. * zoom))
         .rounded_lg()
-        .border_1()
+        .border_2()
         .border_color(if selected {
             colors.primary
         } else {
             colors.border
         })
         .bg(colors.secondary)
+        .overflow_hidden();
+    // An image fills its block, with its name shown above it on the canvas.
+    if let Some(path) = preview.as_ref().filter(|_| zoom >= DETAIL_ZOOM) {
+        return face.child(img(path.clone()).size_full().object_fit(ObjectFit::Contain));
+    }
+    let face = face
         .p(px(12. * zoom))
         // A footer strip keeps the reminder and favourite marks clear of the content.
-        .pb(px(26. * zoom))
-        .overflow_hidden();
+        .pb(px(26. * zoom));
     if zoom < DETAIL_ZOOM {
         return overview_face(face, card, preview, zoom);
     }
@@ -3398,7 +3441,6 @@ fn card_face(card: &Card, preview: Option<PathBuf>, selected: bool, zoom: f32, c
         div()
             .flex()
             .justify_between()
-            .pr(px((23. * zoom).max(14.)))
             .text_size(px(12. * zoom))
             .line_height(px(16. * zoom))
             .text_color(colors.muted_foreground)
@@ -3410,13 +3452,7 @@ fn card_face(card: &Card, preview: Option<PathBuf>, selected: bool, zoom: f32, c
                     .to_string(),
             ),
     )
-    .child(card_preview(
-        &card.content,
-        preview,
-        !card.annotations.is_empty(),
-        zoom,
-        cx,
-    ))
+    .child(card_preview(card, focused, zoom, cx))
     .when_some(card.annotations.last(), |tile, annotation| {
         tile.child(
             div()
@@ -3431,7 +3467,7 @@ fn card_face(card: &Card, preview: Option<PathBuf>, selected: bool, zoom: f32, c
 
 /// Below this zoom a block shows only its title or image, at a size that stays readable.
 const DETAIL_ZOOM: f32 = 0.55;
-/// Below this zoom blocks hide their info button, connector, and link labels.
+/// Below this zoom blocks hide their toolbar, link handles, and link labels.
 const CONTROLS_ZOOM: f32 = 0.35;
 
 fn overview_face(face: Div, card: &Card, preview: Option<PathBuf>, zoom: f32) -> Div {
@@ -3458,9 +3494,6 @@ fn overview_face(face: Div, card: &Card, preview: Option<PathBuf>, zoom: f32) ->
         div()
             .w_full()
             .min_w_0()
-            .when(zoom >= CONTROLS_ZOOM, |title| {
-                title.pr(px((23. * zoom).max(14.)))
-            })
             .text_size(px(size))
             .line_height(px(line))
             .font_weight(FontWeight::MEDIUM)
@@ -3471,21 +3504,22 @@ fn overview_face(face: Div, card: &Card, preview: Option<PathBuf>, zoom: f32) ->
     )
 }
 
-fn card_preview(
-    content: &Content,
-    preview: Option<PathBuf>,
-    has_annotation: bool,
-    zoom: f32,
-    cx: &App,
-) -> Div {
+fn card_preview(card: &Card, focused: bool, zoom: f32, cx: &App) -> Stateful<Div> {
     let colors = cx.theme().colors;
     let body = div()
+        .id("block-body")
+        .flex_1()
         .min_h_0()
         .overflow_hidden()
         .text_size(px(14. * zoom))
         .line_height(px(20. * zoom));
-    match content {
-        Content::Text { text } => body.child(excerpt(text, 240)),
+    match &card.content {
+        Content::Text { text } if focused => body.overflow_y_scroll().child(excerpt(text, 20_000)),
+        Content::Text { text } => {
+            // About as much text as the block has room for.
+            let room = (card.width * card.height / 90.) as usize;
+            body.child(excerpt(text, room.max(240)))
+        }
         Content::Link { url } => {
             let (host, path) = link_preview(url);
             body.child(
@@ -3507,37 +3541,25 @@ fn card_preview(
         Content::File {
             name, mime, bytes, ..
         } => {
-            if let Some(path) = preview {
-                let height = if has_annotation { 66. } else { 91. };
-                body.child(
-                    img(path)
-                        .w_full()
-                        .h(px(height * zoom))
-                        .rounded_sm()
-                        .object_fit(ObjectFit::Contain),
-                )
-                .child(div().truncate().child(excerpt(name, 100)))
+            let kind = mime.split('/').next().unwrap_or("file");
+            let size = if *bytes >= 1024 * 1024 {
+                format!("{:.1} MB", *bytes as f64 / (1024. * 1024.))
+            } else if *bytes >= 1024 {
+                format!("{:.1} KB", *bytes as f64 / 1024.)
             } else {
-                let kind = mime.split('/').next().unwrap_or("file");
-                let size = if *bytes >= 1024 * 1024 {
-                    format!("{:.1} MB", *bytes as f64 / (1024. * 1024.))
-                } else if *bytes >= 1024 {
-                    format!("{:.1} KB", *bytes as f64 / 1024.)
-                } else {
-                    format!("{bytes} B")
-                };
-                body.child(
-                    div()
-                        .font_weight(FontWeight::MEDIUM)
-                        .child(excerpt(name, 100)),
-                )
-                .child(
-                    div()
-                        .text_size(px(12. * zoom))
-                        .text_color(colors.muted_foreground)
-                        .child(format!("{kind} · {size}")),
-                )
-            }
+                format!("{bytes} B")
+            };
+            body.child(
+                div()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child(excerpt(name, 100)),
+            )
+            .child(
+                div()
+                    .text_size(px(12. * zoom))
+                    .text_color(colors.muted_foreground)
+                    .child(format!("{kind} · {size}")),
+            )
         }
     }
 }

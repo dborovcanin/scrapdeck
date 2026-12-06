@@ -19,6 +19,7 @@ gpui_kit_assets::icon_assets!(
         Link,
         MessageSquare,
         Paperclip,
+        ScanSearch,
         SquarePen,
         StickyNote,
         Trash,
