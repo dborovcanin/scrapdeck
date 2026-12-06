@@ -2,7 +2,7 @@ use anyhow::{Result, bail};
 use rusqlite::{Connection, TransactionBehavior};
 
 /// Each entry upgrades the library by one `user_version`.
-const MIGRATIONS: [&str; 7] = [
+const MIGRATIONS: [&str; 8] = [
     "CREATE TABLE spaces (id TEXT PRIMARY KEY, name TEXT NOT NULL);
     CREATE TABLE cards (
         id TEXT PRIMARY KEY,
@@ -106,6 +106,22 @@ const MIGRATIONS: [&str; 7] = [
         card TEXT PRIMARY KEY REFERENCES cards(id) ON DELETE CASCADE,
         added_at TEXT NOT NULL
     );",
+    // Backfilled kinds were inferred from user-editable text. A restore requires a
+    // preceding deletion, and a deletion must either be current or precede a restore.
+    "CREATE INDEX migration_event_kinds ON events(card, kind, seq);
+    UPDATE events SET kind = 'annotated'
+        WHERE kind = 'restored' AND NOT EXISTS (
+            SELECT 1 FROM events deletion WHERE deletion.card = events.card
+                AND deletion.kind = 'deleted' AND deletion.seq < events.seq
+        );
+    UPDATE events SET kind = 'annotated'
+        WHERE kind = 'deleted' AND NOT EXISTS (
+            SELECT 1 FROM cards WHERE cards.id = events.card AND cards.deleted_seq = events.seq
+        ) AND NOT EXISTS (
+            SELECT 1 FROM events restoration WHERE restoration.card = events.card
+                AND restoration.kind = 'restored' AND restoration.seq > events.seq
+        );
+    DROP INDEX migration_event_kinds;",
 ];
 
 pub const VERSION: usize = MIGRATIONS.len();
@@ -124,4 +140,46 @@ pub fn migrate(db: &mut Connection) -> Result<()> {
     tx.pragma_update(None, "user_version", VERSION as i64)?;
     tx.commit()?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repairs_legacy_annotations_with_lifecycle_labels() -> Result<()> {
+        for version in [5, 7] {
+            let mut db = Connection::open_in_memory()?;
+            for step in &MIGRATIONS[..5] {
+                db.execute_batch(step)?;
+            }
+            db.execute_batch(
+                "INSERT INTO spaces VALUES ('space', 'Inbox');
+                 INSERT INTO cards(id,space,captured_at,content,x,y)
+                    VALUES ('clip','space','now','{}',0,0);
+                 INSERT INTO events(space,card,occurred_at,description) VALUES
+                    ('space','clip','now','Captured'),
+                    ('space','clip','now','Restored capture'),
+                    ('space','clip','now','Deleted capture'),
+                    ('space','clip','now','Restored capture'),
+                    ('space','clip','now','Deleted capture');",
+            )?;
+            if version == 7 {
+                for step in &MIGRATIONS[5..7] {
+                    db.execute_batch(step)?;
+                }
+            }
+            db.pragma_update(None, "user_version", version)?;
+            migrate(&mut db)?;
+            let kinds = db
+                .prepare("SELECT kind FROM events ORDER BY seq")?
+                .query_map([], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            assert_eq!(
+                kinds,
+                ["captured", "annotated", "deleted", "restored", "annotated"]
+            );
+        }
+        Ok(())
+    }
 }
