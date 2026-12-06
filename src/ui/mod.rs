@@ -349,6 +349,8 @@ pub struct Workspace {
     undo: undo::UndoHistory,
     /// Selected blocks on the active canvas, in the order they were selected.
     selected: Vec<Uuid>,
+    /// Links chosen by clicking their line, as (source, target).
+    selected_links: Vec<(Uuid, Uuid)>,
     selection_box: Option<selection::SelectionBox>,
     /// How far the selection has moved during a drag, in canvas units.
     group_shift: Option<Point<Pixels>>,
@@ -485,6 +487,7 @@ impl Workspace {
             link_edit: None,
             undo: undo::UndoHistory::default(),
             selected: Vec::new(),
+            selected_links: Vec::new(),
             selection_box: None,
             group_shift: None,
             pending: Vec::new(),
@@ -639,6 +642,7 @@ impl Workspace {
         }
         self.active = index;
         self.selected.clear();
+        self.selected_links.clear();
         if self.chat_open {
             self.chat
                 .update(cx, |chat, cx| chat.set_space(self.space(), window, cx));
@@ -1056,6 +1060,14 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.unlink(source, target);
+        self.link_edit = None;
+        self.focus.focus(window, cx);
+        self.report(false, "Link removed", cx);
+    }
+
+    /// Removes a link from the open canvas, as one undo step.
+    fn unlink(&mut self, source: Uuid, target: Uuid) {
         let space = self.space().id;
         self.writer
             .write(move |store| store.remove_link(space, source, target));
@@ -1067,9 +1079,7 @@ impl Workspace {
             let removed = links.remove(index);
             self.record(undo::Change::Link(Some(removed), None));
         }
-        self.link_edit = None;
-        self.focus.focus(window, cx);
-        self.report(false, "Link removed", cx);
+        self.selected_links.retain(|link| *link != (source, target));
     }
 
     /// Deletes or restores blocks. `record` adds the change to undo history; undo and redo
@@ -1690,7 +1700,7 @@ impl Workspace {
                 MouseButton::Left,
                 cx.listener(|this, event: &MouseDownEvent, window, cx| {
                     this.focus.focus(window, cx);
-                    this.start_box(event);
+                    this.start_box(event, cx);
                 }),
             )
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
@@ -1881,6 +1891,7 @@ impl Workspace {
         let colors = cx.theme().colors;
         let zoom = space.zoom;
         let mut lines = Vec::new();
+        let mut chosen = Vec::new();
         let moving = self.moving_group(cx);
         for (link, route) in space.links.iter().zip(cache.get(space)) {
             if moving.contains(&link.source) || moving.contains(&link.target) {
@@ -1897,15 +1908,14 @@ impl Workspace {
             if visible.size.width > px(0.) && !visible.intersects(&bounds) {
                 continue;
             }
-            lines.push(
-                route
-                    .points
-                    .iter()
-                    .map(|point| offset + *point * zoom)
-                    .collect::<Vec<_>>(),
-            );
-            let at = offset + route.label * zoom;
             let (source, target) = (link.source, link.target);
+            let points = route.points.iter().map(|point| offset + *point * zoom);
+            if self.selected_links.contains(&(source, target)) {
+                chosen.push(points.collect::<Vec<_>>());
+            } else {
+                lines.push(points.collect::<Vec<_>>());
+            }
+            let at = offset + route.label * zoom;
             if self.link_edit == Some((source, target)) {
                 overlay = overlay.child(self.link_editor(at, cx));
                 continue;
@@ -1959,6 +1969,13 @@ impl Workspace {
                     }
                     if let Ok(path) = path.build() {
                         window.paint_path(path, colors.muted_foreground.opacity(0.82));
+                    }
+                    let mut path = PathBuilder::stroke(px(2.4));
+                    for points in &chosen {
+                        append_connector(&mut path, points, bounds.origin);
+                    }
+                    if let Ok(path) = path.build() {
+                        window.paint_path(path, colors.primary);
                     }
                 },
             )
@@ -2806,8 +2823,9 @@ impl Render for Workspace {
                     this.report(false, "Link cancelled", cx);
                 } else if this.panel != Panel::Closed {
                     this.set_panel(Panel::Closed, window, cx);
-                } else if !this.selected.is_empty() {
+                } else if !this.selected.is_empty() || !this.selected_links.is_empty() {
                     this.selected.clear();
+                    this.selected_links.clear();
                     cx.notify();
                 } else if this.chat_open {
                     this.toggle_chat(window, cx);

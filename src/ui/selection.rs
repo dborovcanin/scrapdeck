@@ -1,5 +1,6 @@
 //! Block selection on the canvas: click to select, Ctrl or Shift click to add or remove, drag on
-//! empty canvas to select a box, and move, delete, or undo the selection as a group.
+//! empty canvas to select a box, and move, delete, or undo the selection as a group. Clicking a
+//! link's line selects the link the same way.
 
 use super::{Deletion, HEIGHT, MoveCard, Panel, WIDTH, Workspace, undo};
 use gpui::prelude::*;
@@ -9,6 +10,8 @@ use uuid::Uuid;
 
 /// How far the pointer moves before a press on empty canvas becomes a selection box.
 const BOX_THRESHOLD: f32 = 4.;
+/// How close to a link's line, in screen pixels, a click selects it.
+const LINK_REACH: f32 = 6.;
 
 /// A selection box from `start` to `now`, in window pixels. `base` stays selected (Shift or Ctrl
 /// adds to the selection).
@@ -45,6 +48,7 @@ impl Workspace {
             }
         } else {
             self.selected = vec![id];
+            self.selected_links.clear();
         }
         if event.click_count() >= 2
             || (matches!(self.panel, Panel::Card(_)) && self.selected == [id])
@@ -69,11 +73,48 @@ impl Workspace {
             .map(|card| card.id)
     }
 
-    pub(super) fn start_box(&mut self, event: &MouseDownEvent) {
+    /// The link whose line passes within reach of a window position.
+    fn link_at(&self, position: Point<Pixels>) -> Option<(Uuid, Uuid)> {
+        let at = self.world_point(position);
+        let space = self.space();
+        let reach = LINK_REACH / space.zoom;
+        let mut cache = self.link_routes.borrow_mut();
+        space
+            .links
+            .iter()
+            .zip(cache.get(space))
+            .find(|(_, route)| {
+                route.as_ref().is_some_and(|route| {
+                    route
+                        .points
+                        .windows(2)
+                        .any(|pair| distance(at, pair[0], pair[1]) <= reach)
+                })
+            })
+            .map(|(link, _)| (link.source, link.target))
+    }
+
+    pub(super) fn start_box(&mut self, event: &MouseDownEvent, cx: &mut Context<Self>) {
         if self.card_at(event.position).is_some() || self.link_source.is_some() {
             return;
         }
         let keep = event.modifiers.shift || event.modifiers.control || event.modifiers.platform;
+        if let Some(link) = self.link_at(event.position) {
+            if !keep {
+                self.selected.clear();
+                self.selected_links.clear();
+            }
+            if let Some(index) = self.selected_links.iter().position(|item| *item == link) {
+                self.selected_links.remove(index);
+            } else {
+                self.selected_links.push(link);
+            }
+            cx.notify();
+            return;
+        }
+        if !keep {
+            self.selected_links.clear();
+        }
         self.selection_box = Some(SelectionBox {
             start: event.position,
             now: event.position,
@@ -152,6 +193,15 @@ impl Workspace {
     }
 
     pub(super) fn delete_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let links = std::mem::take(&mut self.selected_links);
+        for &(source, target) in &links {
+            self.unlink(source, target);
+        }
+        match links.len() {
+            0 => {}
+            1 => self.report(false, "Link removed", cx),
+            count => self.report(false, format!("{count} links removed"), cx),
+        }
         if !self.selected.is_empty() {
             let ids = std::mem::take(&mut self.selected);
             self.change_deletion(Deletion::Delete(ids), true, window, cx);
@@ -230,11 +280,32 @@ impl Workspace {
     }
 }
 
+/// The distance from `at` to the segment from `a` to `b`, in canvas units.
+fn distance(at: Point<Pixels>, a: Point<Pixels>, b: Point<Pixels>) -> f32 {
+    let (ax, ay, bx, by) = (
+        f32::from(a.x),
+        f32::from(a.y),
+        f32::from(b.x),
+        f32::from(b.y),
+    );
+    let (px_, py) = (f32::from(at.x), f32::from(at.y));
+    let (dx, dy) = (bx - ax, by - ay);
+    let length = dx * dx + dy * dy;
+    let t = if length == 0. {
+        0.
+    } else {
+        (((px_ - ax) * dx + (py - ay) * dy) / length).clamp(0., 1.)
+    };
+    ((px_ - ax - t * dx).powi(2) + (py - ay - t * dy).powi(2)).sqrt()
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::{MoveCard, Workspace, bind_keys};
-    use crate::store::Store;
-    use gpui::{AppContext as _, QuitMode, WindowOptions, point, px};
+    use crate::store::{BlockLink, Store};
+    use gpui::{
+        AppContext as _, Modifiers, MouseButton, MouseDownEvent, QuitMode, WindowOptions, point, px,
+    };
     use std::{cell::Cell, cell::RefCell, rc::Rc, time::Duration};
 
     #[test]
@@ -304,6 +375,73 @@ mod tests {
                     }
                     .await;
                     result_slot.replace(Some(result));
+                    cx.update(|cx| cx.quit());
+                })
+                .detach();
+            });
+        outcome
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("Window exited before completing the test"))?
+    }
+
+    #[test]
+    fn clicking_a_line_selects_its_link_for_deletion() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = Store::open(root.path().into())?;
+        let space = store.create("Inbox".into())?;
+        let first = store.add_text(space.id, "First".into(), None)?;
+        let second = store.add_text(space.id, "Second".into(), None)?;
+        store.save_link(
+            space.id,
+            &BlockLink {
+                source: first.id,
+                target: second.id,
+                label: String::new(),
+            },
+        )?;
+        let spaces = store.load()?;
+        let outcome = Rc::new(RefCell::new(None));
+        let result_slot = outcome.clone();
+        gpui_platform::headless()
+            .with_quit_mode(QuitMode::Explicit)
+            .run(move |cx| {
+                gpui_component::init(cx);
+                let window = cx
+                    .open_window(WindowOptions::default(), |window, cx| {
+                        cx.new(|cx| Workspace::new(store.clone(), spaces, 0, window, cx))
+                    })
+                    .unwrap();
+                cx.spawn(async move |cx| {
+                    let result = window.update(cx, |view, window, cx| {
+                        let (a, b) = {
+                            let mut cache = view.link_routes.borrow_mut();
+                            let route = cache.get(view.space())[0]
+                                .as_ref()
+                                .ok_or_else(|| anyhow::anyhow!("link has no route"))?;
+                            (route.points[0], route.points[1])
+                        };
+                        let middle = point((a.x + b.x) / 2., (a.y + b.y) / 2.);
+                        let zoom = view.space().zoom;
+                        let position = view.viewport.get().origin
+                            + view.view_offset(view.space().id)
+                            + middle * zoom
+                            + point(px(2.), px(2.));
+                        let press = MouseDownEvent {
+                            button: MouseButton::Left,
+                            position,
+                            modifiers: Modifiers::default(),
+                            click_count: 1,
+                            first_mouse: false,
+                        };
+                        view.start_box(&press, cx);
+                        anyhow::ensure!(view.selected_links == [(first.id, second.id)]);
+                        view.delete_selection(window, cx);
+                        anyhow::ensure!(view.space().links.is_empty());
+                        view.undo_step(false, window, cx);
+                        anyhow::ensure!(view.space().links.len() == 1);
+                        anyhow::Ok(())
+                    });
+                    result_slot.replace(Some(result.and_then(|result| result)));
                     cx.update(|cx| cx.quit());
                 })
                 .detach();
