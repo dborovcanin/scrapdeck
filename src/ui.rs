@@ -1348,6 +1348,13 @@ impl Workspace {
 
     fn timeline(&self, events: &[Event], cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.theme().colors;
+        let cards: HashMap<_, _> = self
+            .space()
+            .cards
+            .iter()
+            .map(|card| (card.id, card))
+            .collect();
+        let mut previous_day = None;
         div()
             .id("timeline-feed")
             .min_w_0()
@@ -1370,36 +1377,85 @@ impl Workspace {
             })
             .children(events.iter().enumerate().map(|(index, event)| {
                 let id = event.card;
-                let card = self.space().cards.iter().find(|card| card.id == id);
-                let label = card.map_or_else(
+                let local = event.at.with_timezone(&Local);
+                let day = local.date_naive();
+                let new_day = previous_day.replace(day) != Some(day);
+                let card = cards.get(&id);
+                let source = card.map_or_else(
                     || "Deleted block".to_owned(),
-                    |card| excerpt(card.content.label(), 100),
+                    |card| excerpt(card.content.label(), 110),
                 );
                 div()
-                    .id(("event", index))
-                    .mt_3()
-                    .p_3()
-                    .bg(colors.secondary)
-                    .rounded_md()
-                    .when(card.is_some(), |row| {
-                        row.cursor_pointer()
-                            .hover(move |row| row.bg(colors.border))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.set_panel(Panel::Card(id), window, cx)
-                            }))
+                    .when(new_day, |group| {
+                        group.child(
+                            div()
+                                .mt_5()
+                                .mb_2()
+                                .text_sm()
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(day.format("%A, %-d %B %Y").to_string()),
+                        )
                     })
                     .child(
                         div()
-                            .text_xs()
-                            .text_color(colors.primary)
-                            .child(format_timestamp(event.at)),
-                    )
-                    .child(div().text_sm().child(excerpt(&event.description, 180)))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(colors.muted_foreground)
-                            .child(label),
+                            .relative()
+                            .ml_1()
+                            .pl_4()
+                            .py_1()
+                            .border_l_1()
+                            .border_color(colors.border)
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top(px(17.))
+                                    .left(px(-4.))
+                                    .size(px(7.))
+                                    .rounded_full()
+                                    .bg(colors.primary),
+                            )
+                            .child(
+                                div()
+                                    .id(("event", index))
+                                    .px_3()
+                                    .py_2()
+                                    .rounded_md()
+                                    .flex()
+                                    .gap_3()
+                                    .when(card.is_some(), |row| {
+                                        row.cursor_pointer()
+                                            .hover(move |row| row.bg(colors.secondary))
+                                            .on_click(cx.listener(move |this, _, window, cx| {
+                                                this.set_panel(Panel::Card(id), window, cx)
+                                            }))
+                                    })
+                                    .child(
+                                        div()
+                                            .w(px(62.))
+                                            .flex_shrink_0()
+                                            .text_xs()
+                                            .text_color(colors.muted_foreground)
+                                            .child(local.format("%H:%M:%S").to_string()),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .child(
+                                                div()
+                                                    .text_sm()
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .child(excerpt(&event.description, 240)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .mt_1()
+                                                    .text_xs()
+                                                    .text_color(colors.muted_foreground)
+                                                    .truncate()
+                                                    .child(source),
+                                            ),
+                                    ),
+                            ),
                     )
             }))
     }
