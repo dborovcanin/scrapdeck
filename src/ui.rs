@@ -1,20 +1,18 @@
-use crate::store::{Card, Content, Event, Space, Store, Timestamp};
+use crate::{
+    store::{Card, Content, Event, Space, Store, Timestamp},
+    theme::ThemePreference,
+};
 use chrono::{Local, Utc};
 use gpui::prelude::*;
 use gpui::*;
-use gpui_component::input::{Input, InputState, Textarea, TextareaState};
+use gpui_component::{
+    ActiveTheme as _, IndexPath,
+    input::{Input, InputState, Textarea, TextareaState},
+    select::{Select, SelectEvent, SelectState},
+};
 use std::{cell::Cell, path::PathBuf, rc::Rc};
 use uuid::Uuid;
 
-const SIDEBAR: u32 = 0x171c1d;
-const BOARD: u32 = 0x1d2323;
-const PANEL: u32 = 0x212827;
-const TILE: u32 = 0x293230;
-const LINE: u32 = 0x3d4946;
-const TEXT: u32 = 0xf0efe7;
-const MUTED: u32 = 0xaebbb2;
-const ACCENT: u32 = 0xc8dcab;
-const ERROR: u32 = 0xffb8a5;
 const WIDTH: f32 = 214.;
 const HEIGHT: f32 = 166.;
 const MARGIN: f32 = 23.;
@@ -54,14 +52,15 @@ struct MoveCard(Uuid);
 
 struct DragPreview;
 impl Render for DragPreview {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = cx.theme().colors;
         div()
             .w(px(WIDTH))
             .h(px(34.))
             .rounded_md()
             .border_1()
-            .border_color(rgb(ACCENT))
-            .bg(rgb(TILE))
+            .border_color(colors.primary)
+            .bg(colors.secondary)
     }
 }
 
@@ -73,6 +72,7 @@ pub struct Workspace {
     focus: FocusHandle,
     scroll: ScrollHandle,
     origin: Rc<Cell<Point<Pixels>>>,
+    theme_picker: Entity<SelectState<Vec<ThemePreference>>>,
     note: Entity<TextareaState>,
     name: Entity<InputState>,
     annotation: Entity<TextareaState>,
@@ -94,6 +94,33 @@ impl Workspace {
     ) -> Self {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
+        let preference = ThemePreference::current(cx);
+        preference.apply(window.appearance(), cx);
+        let choices = ThemePreference::ALL.to_vec();
+        let selected = choices
+            .iter()
+            .position(|choice| *choice == preference)
+            .map(|row| IndexPath::default().row(row));
+        let theme_picker = cx.new(|cx| SelectState::new(choices, selected, window, cx));
+        cx.subscribe_in(&theme_picker, window, |this, _, event, window, cx| {
+            if let SelectEvent::Confirm(Some(preference)) = event {
+                preference.apply(window.appearance(), cx);
+                if let Err(error) = preference.save() {
+                    this.report(
+                        true,
+                        format!("Could not save theme preference: {error:#}"),
+                        cx,
+                    );
+                }
+            }
+        })
+        .detach();
+        cx.observe_window_appearance(window, |_, window, cx| {
+            if ThemePreference::current(cx) == ThemePreference::System {
+                ThemePreference::System.apply(window.appearance(), cx);
+            }
+        })
+        .detach();
         Self {
             store,
             spaces,
@@ -102,6 +129,7 @@ impl Workspace {
             panel: Panel::Closed,
             scroll: ScrollHandle::new(),
             origin: Rc::default(),
+            theme_picker,
             note: cx
                 .new(|cx| TextareaState::new(window, cx).placeholder("Write or paste a thought…")),
             name: cx.new(|cx| InputState::new(window, cx).placeholder("Space name")),
@@ -532,6 +560,7 @@ impl Workspace {
     }
 
     fn board(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = cx.theme().colors;
         let origin = self.origin.clone();
         let space = self.space();
         let waiting = self.pending.iter().filter(|(id, _, _)| *id == space.id);
@@ -564,11 +593,11 @@ impl Workspace {
             .min_h_0()
             .flex_1()
             .overflow_hidden()
-            .bg(rgb(BOARD))
+            .bg(colors.background)
             .child(
                 canvas(
                     |_, _, _| {},
-                    |bounds, _, window, _| {
+                    move |bounds, _, window, _| {
                         let columns = (f32::from(bounds.size.width) / 22.) as usize;
                         let rows = (f32::from(bounds.size.height) / 22.) as usize;
                         for x in 0..columns {
@@ -577,7 +606,7 @@ impl Workspace {
                                     + point(px(10. + x as f32 * 22.), px(10. + y as f32 * 22.));
                                 window.paint_quad(fill(
                                     Bounds::new(at, size(px(1.3), px(1.3))),
-                                    rgb(0x3b4844),
+                                    colors.border,
                                 ));
                             }
                         }
@@ -604,7 +633,9 @@ impl Workspace {
                         MouseButton::Left,
                         cx.listener(|this, _, window, cx| this.focus.focus(window, cx)),
                     )
-                    .drag_over::<ExternalPaths>(|style, _, _, _| style.bg(rgba(0xc8dcab19)))
+                    .drag_over::<ExternalPaths>(move |style, _, _, _| {
+                        style.bg(colors.primary.opacity(0.10))
+                    })
                     .on_drop(cx.listener(|this, files: &ExternalPaths, window, cx| {
                         this.capture(
                             this.active,
@@ -660,7 +691,7 @@ impl Workspace {
                                             .absolute()
                                             .top(px(46.))
                                             .left(px(28.))
-                                            .text_color(rgb(MUTED))
+                                            .text_color(colors.muted_foreground)
                                             .text_sm()
                                             .child("Paste or drop something here."),
                                     )
@@ -677,11 +708,11 @@ impl Workspace {
                                     .h(px(HEIGHT))
                                     .rounded_lg()
                                     .border_1()
-                                    .border_color(rgb(LINE))
-                                    .bg(rgb(TILE))
+                                    .border_color(colors.border)
+                                    .bg(colors.secondary)
                                     .p_3()
                                     .text_sm()
-                                    .text_color(rgb(MUTED))
+                                    .text_color(colors.muted_foreground)
                                     .child("Saving…")
                             })),
                     ),
@@ -689,6 +720,7 @@ impl Workspace {
     }
 
     fn tile(&self, card: &Card, cx: &mut Context<Self>) -> Stateful<Div> {
+        let colors = cx.theme().colors;
         let id = card.id;
         let selected = self.panel == Panel::Card(id);
         let preview = matches!(card.content, Content::File { preview: true, .. })
@@ -705,12 +737,16 @@ impl Workspace {
             .gap_2()
             .rounded_lg()
             .border_1()
-            .border_color(rgb(if selected { ACCENT } else { LINE }))
-            .bg(rgb(TILE))
+            .border_color(if selected {
+                colors.primary
+            } else {
+                colors.border
+            })
+            .bg(colors.secondary)
             .p_3()
             .overflow_hidden()
             .cursor_pointer()
-            .hover(|style| style.border_color(rgb(MUTED)))
+            .hover(move |style| style.border_color(colors.muted_foreground))
             .on_click(
                 cx.listener(move |this, _, window, cx| this.set_panel(Panel::Card(id), window, cx)),
             )
@@ -720,8 +756,8 @@ impl Workspace {
                     .flex()
                     .justify_between()
                     .text_xs()
-                    .text_color(rgb(MUTED))
-                    .child(div().text_color(rgb(ACCENT)).child(card.content.kind()))
+                    .text_color(colors.muted_foreground)
+                    .child(div().text_color(colors.primary).child(card.content.kind()))
                     .child(
                         card.captured_at
                             .with_timezone(&Local)
@@ -748,7 +784,7 @@ impl Workspace {
                 tile.child(
                     div()
                         .text_xs()
-                        .text_color(rgb(MUTED))
+                        .text_color(colors.muted_foreground)
                         .overflow_hidden()
                         .child(excerpt(&card.annotation, 75)),
                 )
@@ -756,6 +792,7 @@ impl Workspace {
     }
 
     fn timeline(&self, events: &[Event], cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = cx.theme().colors;
         div()
             .id("timeline-feed")
             .min_w_0()
@@ -772,7 +809,7 @@ impl Workspace {
                 list.child(
                     div()
                         .mt_3()
-                        .text_color(rgb(MUTED))
+                        .text_color(colors.muted_foreground)
                         .child("Captures and annotations will appear here."),
                 )
             })
@@ -789,25 +826,31 @@ impl Workspace {
                     .id(("event", index))
                     .mt_3()
                     .p_3()
-                    .bg(rgb(TILE))
+                    .bg(colors.secondary)
                     .rounded_md()
                     .cursor_pointer()
-                    .hover(|row| row.bg(rgb(LINE)))
+                    .hover(move |row| row.bg(colors.border))
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.set_panel(Panel::Card(id), window, cx)
                     }))
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgb(ACCENT))
+                            .text_color(colors.primary)
                             .child(format_timestamp(event.at)),
                     )
                     .child(div().text_sm().child(excerpt(&event.description, 180)))
-                    .child(div().text_xs().text_color(rgb(MUTED)).child(label))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(colors.muted_foreground)
+                            .child(label),
+                    )
             }))
     }
 
     fn panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = cx.theme().colors;
         let title = match self.panel {
             Panel::Closed => "",
             Panel::Write => "New text",
@@ -821,8 +864,8 @@ impl Workspace {
             .min_h_0()
             .overflow_y_scroll()
             .border_l_1()
-            .border_color(rgb(LINE))
-            .bg(rgb(PANEL))
+            .border_color(colors.border)
+            .bg(colors.popover)
             .p_4()
             .child(
                 div()
@@ -831,17 +874,19 @@ impl Workspace {
                     .justify_between()
                     .mb_4()
                     .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
-                    .child(button("close-panel", "Close", false).on_click(cx.listener(
-                        |this, _, window, cx| {
-                            this.set_panel(Panel::Closed, window, cx);
-                        },
-                    ))),
+                    .child(
+                        button(cx, "close-panel", "Close", false).on_click(cx.listener(
+                            |this, _, window, cx| {
+                                this.set_panel(Panel::Closed, window, cx);
+                            },
+                        )),
+                    ),
             );
         match self.panel {
             Panel::Closed => {}
             Panel::Write => {
                 section = section.child(Textarea::new(&self.note).h(px(172.))).child(
-                    button("save-text", "Save capture", true)
+                    button(cx, "save-text", "Save capture", true)
                         .mt_3()
                         .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
                 );
@@ -849,6 +894,7 @@ impl Workspace {
             Panel::Space => {
                 section = section.child(Input::new(&self.name)).child(
                     button(
+                        cx,
                         "create-space",
                         if self.creating {
                             "Creating…"
@@ -872,7 +918,7 @@ impl Workspace {
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(rgb(MUTED))
+                                .text_color(colors.muted_foreground)
                                 .child(format_timestamp(card.captured_at)),
                         )
                         .child(
@@ -885,7 +931,7 @@ impl Workspace {
                                 .child(excerpt(card.content.label(), 6000)),
                         )
                         .child(
-                            button("open-card", action, false)
+                            button(cx, "open-card", action, false)
                                 .mt_2()
                                 .on_click(cx.listener(move |this, _, _, cx| this.open(id, cx))),
                         )
@@ -900,6 +946,7 @@ impl Workspace {
                         .child(Textarea::new(&self.annotation).h(px(108.)))
                         .child(
                             button(
+                                cx,
                                 "save-annotation",
                                 if self.saving_annotation {
                                     "Saving…"
@@ -920,6 +967,7 @@ impl Workspace {
 
 impl Render for Workspace {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let colors = cx.theme().colors;
         let count = self.space().cards.len();
         let active = self.active;
         let timeline = self.timeline.is_some();
@@ -927,8 +975,8 @@ impl Render for Workspace {
             .key_context("Scrapdeck")
             .size_full()
             .flex()
-            .bg(rgb(BOARD))
-            .text_color(rgb(TEXT))
+            .bg(colors.background)
+            .text_color(colors.foreground)
             .on_action(cx.listener(|this, _: &CaptureClipboard, window, cx| this.paste(window, cx)))
             .on_action(
                 cx.listener(|this, _: &Compose, window, cx| {
@@ -948,9 +996,9 @@ impl Render for Workspace {
                     .w(px(180.))
                     .min_h_0()
                     .flex_shrink_0()
-                    .bg(rgb(SIDEBAR))
+                    .bg(colors.sidebar)
                     .border_r_1()
-                    .border_color(rgb(LINE))
+                    .border_color(colors.border)
                     .flex()
                     .flex_col()
                     .p_3()
@@ -962,7 +1010,7 @@ impl Render for Workspace {
                             .gap_2()
                             .px_2()
                             .py_2()
-                            .child(div().size(px(9.)).rounded_full().bg(rgb(ACCENT)))
+                            .child(div().size(px(9.)).rounded_full().bg(colors.primary))
                             .child(
                                 div()
                                     .text_lg()
@@ -977,9 +1025,9 @@ impl Render for Workspace {
                             .justify_between()
                             .px_2()
                             .text_sm()
-                            .text_color(rgb(MUTED))
+                            .text_color(colors.muted_foreground)
                             .child("Spaces")
-                            .child(button("new-space", "+", false).on_click(cx.listener(
+                            .child(button(cx, "new-space", "+", false).on_click(cx.listener(
                                 |this, _, window, cx| {
                                     this.set_panel(Panel::Space, window, cx);
                                 },
@@ -995,12 +1043,25 @@ impl Render for Workspace {
                             .flex_col()
                             .gap_1()
                             .children(self.spaces.iter().enumerate().map(|(index, space)| {
-                                button(("space", index), excerpt(&space.name, 20), active == index)
-                                    .w_full()
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.switch(index, window, cx)
-                                    }))
+                                button(
+                                    cx,
+                                    ("space", index),
+                                    excerpt(&space.name, 20),
+                                    active == index,
+                                )
+                                .w_full()
+                                .on_click(cx.listener(
+                                    move |this, _, window, cx| this.switch(index, window, cx),
+                                ))
                             })),
+                    )
+                    .child(
+                        div().h(px(32.)).flex_shrink_0().child(
+                            Select::new(&self.theme_picker)
+                                .accessibility_label("Theme")
+                                .title_prefix("Theme: ")
+                                .w_full(),
+                        ),
                     ),
             )
             .child(
@@ -1018,8 +1079,8 @@ impl Render for Workspace {
                             .justify_between()
                             .px_5()
                             .border_b_1()
-                            .border_color(rgb(LINE))
-                            .bg(rgb(PANEL))
+                            .border_color(colors.border)
+                            .bg(colors.popover)
                             .child(
                                 div()
                                     .min_w_0()
@@ -1035,6 +1096,7 @@ impl Render for Workspace {
                                     .flex_shrink_0()
                                     .child(
                                         button(
+                                            cx,
                                             "timeline",
                                             if timeline { "Canvas" } else { "Timeline" },
                                             false,
@@ -1053,13 +1115,13 @@ impl Render for Workspace {
                                             }),
                                         ),
                                     )
-                                    .child(button("attach", "Attach", false).on_click(
+                                    .child(button(cx, "attach", "Attach", false).on_click(
                                         cx.listener(|this, _, window, cx| this.choose(window, cx)),
                                     ))
-                                    .child(button("paste", "Paste", false).on_click(
+                                    .child(button(cx, "paste", "Paste", false).on_click(
                                         cx.listener(|this, _, window, cx| this.paste(window, cx)),
                                     ))
-                                    .child(button("compose", "New text", true).on_click(
+                                    .child(button(cx, "compose", "New text", true).on_click(
                                         cx.listener(|this, _, window, cx| {
                                             this.set_panel(Panel::Write, window, cx)
                                         }),
@@ -1088,15 +1150,19 @@ impl Render for Workspace {
                             .h(px(32.))
                             .flex_shrink_0()
                             .px_4()
-                            .bg(rgb(PANEL))
+                            .bg(colors.popover)
                             .border_t_1()
-                            .border_color(rgb(LINE))
+                            .border_color(colors.border)
                             .text_xs()
-                            .text_color(rgb(MUTED))
+                            .text_color(colors.muted_foreground)
                             .child(
                                 div().overflow_hidden().child(match &self.status {
                                     Some((bad, message)) => div()
-                                        .text_color(rgb(if *bad { ERROR } else { MUTED }))
+                                        .text_color(if *bad {
+                                            colors.danger
+                                        } else {
+                                            colors.muted_foreground
+                                        })
                                         .child(message.clone()),
                                     None => div().child(if cfg!(target_os = "macos") {
                                         "⌘V to paste"
@@ -1121,10 +1187,12 @@ impl Render for Workspace {
 }
 
 fn button(
+    cx: &App,
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
     primary: bool,
 ) -> Stateful<Div> {
+    let colors = cx.theme().colors;
     div()
         .id(id)
         .cursor_pointer()
@@ -1133,9 +1201,23 @@ fn button(
         .py_1p5()
         .text_sm()
         .font_weight(FontWeight::MEDIUM)
-        .text_color(rgb(if primary { SIDEBAR } else { TEXT }))
-        .bg(rgb(if primary { ACCENT } else { TILE }))
-        .hover(move |style| style.bg(rgb(if primary { 0xd8e8c3 } else { LINE })))
+        .text_color(if primary {
+            colors.primary_foreground
+        } else {
+            colors.foreground
+        })
+        .bg(if primary {
+            colors.primary
+        } else {
+            colors.secondary
+        })
+        .hover(move |style| {
+            style.bg(if primary {
+                colors.primary_hover
+            } else {
+                colors.border
+            })
+        })
         .child(label.into())
 }
 

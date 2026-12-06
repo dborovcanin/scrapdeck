@@ -1,4 +1,5 @@
 mod store;
+mod theme;
 mod ui;
 
 use anyhow::{Context, Result};
@@ -74,7 +75,11 @@ fn run() -> Result<()> {
             return;
         }
         gpui_component::init(cx);
-        gpui_component::Theme::change(gpui_component::ThemeMode::Dark, None, cx);
+        let preference = theme::ThemePreference::load().unwrap_or_else(|error| {
+            eprintln!("Scrapdeck: {error:#}");
+            theme::ThemePreference::default()
+        });
+        preference.apply(cx.window_appearance(), cx);
         ui::bind_keys(cx);
         if !service {
             if let Err(error) = open_workspace(&store, cx) {
