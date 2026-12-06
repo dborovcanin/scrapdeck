@@ -1,6 +1,6 @@
 //! Search palette across every canvas. Ctrl+K opens it; Enter jumps to the block.
 
-use super::{Panel, Workspace};
+use super::Workspace;
 use gpui::prelude::*;
 use gpui::*;
 use gpui_component::{
@@ -141,26 +141,14 @@ impl Workspace {
         let Some(hit) = self.search.hits.get(index) else {
             return;
         };
-        let (canvas, card) = (hit.canvas, hit.card);
+        let card = hit.card;
         if let Some(source) = self.search.link_from {
             self.close_search(window, cx);
             self.connect(source, card, window, cx);
             return;
         }
-        let Some(position) = self.spaces.iter().position(|space| space.id == canvas) else {
-            return;
-        };
-        if position != self.active {
-            self.switch(position, window, cx);
-            if self.active != position {
-                return;
-            }
-        }
-        self.close_search(window, cx);
-        self.chat_open = false;
-        self.timeline = None;
-        if self.reveal_card(card) {
-            self.set_panel(Panel::Card(card), window, cx);
+        if self.open_block(card, window, cx) {
+            self.close_search(window, cx);
         }
     }
 

@@ -1,5 +1,6 @@
 mod chat;
 mod diagram;
+mod favorites;
 
 #[cfg(target_os = "linux")]
 mod history;
@@ -45,13 +46,14 @@ actions!(
         OpenHistory,
         OpenSearch,
         LinkBlock,
+        ToggleFavorite,
         TogglePan,
         FitCanvas
     ]
 );
 
 pub fn bind_keys(cx: &mut App) {
-    let (paste, force_paste, compose, submit, find, link) = if cfg!(target_os = "macos") {
+    let (paste, force_paste, compose, submit, find, link, favorite) = if cfg!(target_os = "macos") {
         (
             "cmd-v",
             "cmd-shift-v",
@@ -59,6 +61,7 @@ pub fn bind_keys(cx: &mut App) {
             "cmd-enter",
             "cmd-k",
             "cmd-l",
+            "cmd-d",
         )
     } else {
         (
@@ -68,6 +71,7 @@ pub fn bind_keys(cx: &mut App) {
             "ctrl-enter",
             "ctrl-k",
             "ctrl-l",
+            "ctrl-d",
         )
     };
     #[cfg(target_os = "linux")]
@@ -84,6 +88,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(compose, Compose, Some("Scrapdeck")),
         KeyBinding::new(find, OpenSearch, Some("Scrapdeck")),
         KeyBinding::new(link, LinkBlock, Some("Scrapdeck")),
+        KeyBinding::new(favorite, ToggleFavorite, Some("Scrapdeck")),
         KeyBinding::new("/", OpenSearch, Some("ScrapdeckCanvas")),
         KeyBinding::new(submit, Submit, Some("Scrapdeck")),
         KeyBinding::new("escape", Dismiss, Some("Scrapdeck")),
@@ -302,6 +307,8 @@ pub struct Workspace {
     annotation: Entity<TextareaState>,
     editing_annotation: Option<i64>,
     link_source: Option<Uuid>,
+    /// Starred blocks in the order they were starred. Deleted ones stay until unstarred.
+    favorites: Vec<Uuid>,
     link_routes: RefCell<diagram::RouteCache>,
     link_text: Entity<TextareaState>,
     pending: Vec<(Uuid, Uuid, Point<Pixels>)>,
@@ -371,6 +378,7 @@ impl Workspace {
         Self {
             writer: writer::Writer::new(store.clone(), window, cx),
             zoom_save: 0,
+            favorites: store.favorites().unwrap_or_default(),
             store,
             spaces,
             active,
@@ -422,11 +430,14 @@ impl Workspace {
     /// Reads the library again after another process, such as an agent, changed it.
     pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let store = self.store.clone();
-        let task = cx.background_spawn(async move { store.load() });
+        let task = cx.background_spawn(async move { Ok((store.load()?, store.favorites()?)) });
         cx.spawn_in(window, async move |this, cx| {
-            let result = task.await;
+            let result: anyhow::Result<_> = task.await;
             let _ = this.update_in(cx, |this, window, cx| match result {
-                Ok(spaces) if !spaces.is_empty() => this.replace_spaces(spaces, window, cx),
+                Ok((spaces, favorites)) if !spaces.is_empty() => {
+                    this.favorites = favorites;
+                    this.replace_spaces(spaces, window, cx)
+                }
                 Ok(_) => {}
                 Err(error) => this.report(true, format!("{error:#}"), cx),
             });
@@ -1865,6 +1876,17 @@ impl Workspace {
             .on_drop(cx.listener(move |this, link: &ConnectBlock, window, cx| {
                 this.connect_block(link, id, window, cx);
             }))
+            .when(self.is_favorite(id) && zoom >= 0.2, |tile| {
+                tile.child(
+                    div()
+                        .absolute()
+                        .bottom(px(5. * zoom))
+                        .right(px(8. * zoom))
+                        .text_size(px((13. * zoom).max(9.)))
+                        .text_color(colors.primary)
+                        .child("★"),
+                )
+            })
             .on_click(cx.listener(move |this, _, window, cx| this.select_card(id, window, cx)))
             .on_mouse_down(
                 MouseButton::Left,
@@ -1963,7 +1985,21 @@ impl Workspace {
                     let view = view.read(cx);
                     !view.changing_deletion && !view.saving_annotation && !view.deleting_space
                 });
+                let star = link_workspace.clone();
+                let favorite = link_workspace
+                    .upgrade()
+                    .is_some_and(|view| view.read(cx).is_favorite(id));
                 menu.item(
+                    PopupMenuItem::new(if favorite {
+                        "Remove from favorites"
+                    } else {
+                        "Add to favorites"
+                    })
+                    .on_click(move |_, _, cx| {
+                        let _ = star.update(cx, |this, cx| this.toggle_favorite(id, cx));
+                    }),
+                )
+                .item(
                     PopupMenuItem::new("Link to block").on_click(move |_, window, cx| {
                         let _ = link.update(cx, |this, cx| this.start_link(id, window, cx));
                     }),
@@ -2267,6 +2303,21 @@ impl Workspace {
                             button(cx, "open-card", action, false)
                                 .on_click(cx.listener(move |this, _, _, cx| this.open(id, cx))),
                         )
+                        .child(
+                            button(
+                                cx,
+                                "favorite-card",
+                                if self.is_favorite(id) {
+                                    "★ Favorite"
+                                } else {
+                                    "☆ Favorite"
+                                },
+                                self.is_favorite(id),
+                            )
+                            .on_click(
+                                cx.listener(move |this, _, _, cx| this.toggle_favorite(id, cx)),
+                            ),
+                        )
                         .when(
                             !self.changing_deletion && !self.saving_annotation,
                             |actions| {
@@ -2510,6 +2561,11 @@ impl Render for Workspace {
             .flex()
             .bg(colors.background)
             .on_action(cx.listener(|this, _: &OpenSearch, window, cx| this.open_search(window, cx)))
+            .on_action(cx.listener(|this, _: &ToggleFavorite, _, cx| {
+                if let Panel::Card(id) = this.panel {
+                    this.toggle_favorite(id, cx);
+                }
+            }))
             .on_action(cx.listener(|this, _: &LinkBlock, window, cx| {
                 if let Panel::Card(id) = this.panel {
                     this.open_link_picker(id, window, cx);
@@ -2583,6 +2639,7 @@ impl Render for Workspace {
                         let sidebar = sidebar.child(history_button);
                         sidebar
                     })
+                    .children(self.render_favorites(cx))
                     .child(
                         div()
                             .flex()
