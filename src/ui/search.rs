@@ -415,7 +415,7 @@ mod tests {
                             anyhow::ensure!(view.search.hits.len() == 1);
                             anyhow::ensure!(view.search.hits[0].card == target.id);
                             view.open_hit(0, window, cx);
-                            anyhow::ensure!(view.panel == Panel::Link(card.id, target.id));
+                            anyhow::ensure!(view.link_edit == Some((card.id, target.id)));
                             anyhow::Ok(())
                         })??;
                         for _ in 0..100 {

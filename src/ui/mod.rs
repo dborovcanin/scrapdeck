@@ -26,7 +26,7 @@ use gpui::*;
 use gpui_component::{
     ActiveTheme as _, Icon, IndexPath, Sizable as _,
     button::{Button, ButtonVariants as _},
-    input::{Input, InputState, Textarea, TextareaState},
+    input::{Input, InputEvent, InputState, Textarea, TextareaState},
     menu::{ContextMenuExt, PopupMenuItem},
     select::{Select, SelectEvent, SelectState},
     tooltip::Tooltip,
@@ -112,7 +112,6 @@ enum Panel {
     RenameSpace(Uuid),
     DeleteSpace(Uuid),
     Card(Uuid),
-    Link(Uuid, Uuid),
 }
 
 enum Capture {
@@ -309,7 +308,9 @@ pub struct Workspace {
     /// Starred blocks in the order they were starred. Deleted ones stay until unstarred.
     favorites: Vec<Uuid>,
     link_routes: RefCell<diagram::RouteCache>,
-    link_text: Entity<TextareaState>,
+    link_text: Entity<InputState>,
+    /// The link whose label is being typed in place on the canvas.
+    link_edit: Option<(Uuid, Uuid)>,
     pending: Vec<(Uuid, Uuid, Point<Pixels>)>,
     saving_annotation: bool,
     changing_deletion: bool,
@@ -376,6 +377,17 @@ impl Workspace {
             }
         })
         .detach();
+        let link_text = cx.new(|cx| InputState::new(window, cx).placeholder("Label"));
+        cx.subscribe_in(
+            &link_text,
+            window,
+            |this, _, event, window, cx| match event {
+                InputEvent::PressEnter { .. } => this.save_link(true, window, cx),
+                InputEvent::Blur => this.save_link(false, window, cx),
+                _ => {}
+            },
+        )
+        .detach();
         let workspace = cx.weak_entity();
         let chat = cx.new(|cx| {
             ChatPane::new(
@@ -428,9 +440,8 @@ impl Workspace {
             editing_annotation: None,
             link_source: None,
             link_routes: RefCell::default(),
-            link_text: cx.new(|cx| {
-                TextareaState::new(window, cx).placeholder("How are these blocks related?")
-            }),
+            link_text,
+            link_edit: None,
             pending: Vec::new(),
             saving_annotation: false,
             changing_deletion: false,
@@ -489,11 +500,16 @@ impl Workspace {
         let stale = |id: &Uuid| !space.cards.iter().any(|card| card.id == *id);
         let stale_panel = match self.panel {
             Panel::Card(id) => stale(&id),
-            Panel::Link(source, target) => stale(&source) || stale(&target),
             _ => false,
         };
+        let stale_edit = self
+            .link_edit
+            .is_some_and(|(source, target)| stale(&source) || stale(&target));
         if self.link_source.as_ref().is_some_and(stale) {
             self.link_source = None;
+        }
+        if stale_edit {
+            self.link_edit = None;
         }
         if stale_panel {
             self.set_panel(Panel::Closed, window, cx);
@@ -546,9 +562,6 @@ impl Workspace {
         self.panel = panel;
         match panel {
             Panel::Write => self.note.update(cx, |state, cx| state.focus(window, cx)),
-            Panel::Link(_, _) => self
-                .link_text
-                .update(cx, |state, cx| state.focus(window, cx)),
             Panel::Space | Panel::RenameSpace(_) => {
                 self.name.update(cx, |state, cx| state.focus(window, cx))
             }
@@ -702,7 +715,6 @@ impl Workspace {
                 })
                 .detach();
             }
-            Panel::Link(source, target) => self.save_link(source, target, window, cx),
             Panel::Card(id)
                 if !self.saving_annotation && !self.changing_deletion && !self.deleting_space =>
             {
@@ -910,11 +922,12 @@ impl Workspace {
             self.writer
                 .write(move |store| store.save_link(space, &saved));
             self.spaces[self.active].links.push(link);
-            self.report(false, "Linked. Add a label or press Esc", cx);
+            self.report(false, "Linked. Type a label and press Enter, or Esc", cx);
         }
         self.edit_link(source, target, window, cx);
     }
 
+    /// Opens a label field on the link's arrow, moving the view to it when it is off screen.
     fn edit_link(
         &mut self,
         source: Uuid,
@@ -922,46 +935,73 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let label = self
-            .space()
+        let space = self.space();
+        let Some(link) = space
             .links
             .iter()
             .find(|link| link.source == source && link.target == target)
-            .map(|link| link.label.clone())
-            .unwrap_or_default();
-        self.link_text
-            .update(cx, |state, cx| state.set_value(label, window, cx));
-        self.set_panel(Panel::Link(source, target), window, cx);
+        else {
+            return;
+        };
+        let label = link.label.clone();
+        let center = |id: Uuid| {
+            space
+                .cards
+                .iter()
+                .find(|card| card.id == id)
+                .map(|card| point(px(card.x + WIDTH / 2.), px(card.y + HEIGHT / 2.)))
+        };
+        if let (Some(from), Some(to)) = (center(source), center(target)) {
+            let middle = (from + to) / 2.;
+            let bounds = self.viewport.get();
+            let on_screen = self.view_offset(space.id) + middle * space.zoom;
+            if bounds.size.width > px(0.)
+                && !Bounds::new(point(px(0.), px(0.)), bounds.size).contains(&on_screen)
+            {
+                self.view_offsets.insert(
+                    space.id,
+                    bounds.center() - bounds.origin - middle * space.zoom,
+                );
+            }
+        }
+        self.link_edit = Some((source, target));
+        self.link_text.update(cx, |state, cx| {
+            state.set_value(label, window, cx);
+            state.focus(window, cx);
+        });
+        cx.notify();
     }
 
-    fn save_link(
-        &mut self,
-        source: Uuid,
-        target: Uuid,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let label = self.link_text.read(cx).value().trim().to_owned();
-        let link = BlockLink {
-            source,
-            target,
-            label,
+    /// Saves the label being typed. `refocus` returns the keyboard to the canvas; when the field
+    /// lost focus to something else, that keeps it.
+    fn save_link(&mut self, refocus: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((source, target)) = self.link_edit.take() else {
+            return;
         };
+        let label = self.link_text.read(cx).value().trim().to_owned();
         let space = self.space().id;
-        let saved = link.clone();
-        self.writer
-            .write(move |store| store.save_link(space, &saved));
-        let links = &mut self.spaces[self.active].links;
-        if let Some(previous) = links
+        if let Some(link) = self.spaces[self.active]
+            .links
             .iter_mut()
             .find(|link| link.source == source && link.target == target)
+            && link.label != label
         {
-            *previous = link;
-        } else {
-            links.push(link);
+            link.label = label;
+            let saved = link.clone();
+            self.writer
+                .write(move |store| store.save_link(space, &saved));
+            self.report(false, "Link label saved", cx);
         }
-        self.set_panel(Panel::Closed, window, cx);
-        self.report(false, "Link saved", cx);
+        if refocus {
+            self.focus.focus(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn cancel_link_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.link_edit = None;
+        self.focus.focus(window, cx);
+        cx.notify();
     }
 
     fn remove_link(
@@ -977,7 +1017,8 @@ impl Workspace {
         self.spaces[self.active]
             .links
             .retain(|link| link.source != source || link.target != target);
-        self.set_panel(Panel::Closed, window, cx);
+        self.link_edit = None;
+        self.focus.focus(window, cx);
         self.report(false, "Link removed", cx);
     }
 
@@ -1023,10 +1064,15 @@ impl Workspace {
                     if active && this.link_source == Some(id) {
                         this.link_source = None;
                     }
-                    if active && (this.panel == Panel::Card(id)
-                        || matches!(this.panel, Panel::Link(source, target) if source == id || target == id))
-                    {
+                    if active && this.panel == Panel::Card(id) {
                         this.set_panel(Panel::Closed, window, cx);
+                    }
+                    if active
+                        && this
+                            .link_edit
+                            .is_some_and(|(source, target)| source == id || target == id)
+                    {
+                        this.link_edit = None;
                     }
                     "Block deleted"
                 };
@@ -1761,10 +1807,14 @@ impl Workspace {
                     .collect::<Vec<_>>(),
             );
             let at = offset + route.label * zoom;
+            let (source, target) = (link.source, link.target);
+            if self.link_edit == Some((source, target)) {
+                overlay = overlay.child(self.link_editor(at, cx));
+                continue;
+            }
             if zoom < CONTROLS_ZOOM || (visible.size.width > px(0.) && !visible.contains(&at)) {
                 continue;
             }
-            let (source, target) = (link.source, link.target);
             let caption = if link.label.is_empty() {
                 "↗".to_owned()
             } else {
@@ -1818,6 +1868,45 @@ impl Workspace {
             .size_full(),
         );
         (connectors, overlay)
+    }
+
+    /// The label field drawn on a link's arrow while it is being named.
+    fn link_editor(&self, at: Point<Pixels>, cx: &mut Context<Self>) -> impl IntoElement + use<> {
+        let colors = cx.theme().colors;
+        let Some((source, target)) = self.link_edit else {
+            return div();
+        };
+        div()
+            .absolute()
+            .left((at.x - px(110.)).max(px(4.)))
+            .top(at.y - px(14.))
+            .w(px(220.))
+            .flex()
+            .items_center()
+            .gap_1()
+            .p_0p5()
+            .rounded_md()
+            .bg(colors.background)
+            .border_1()
+            .border_color(colors.primary)
+            .shadow_md()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" {
+                    this.cancel_link_edit(window, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .child(
+                div()
+                    .flex_1()
+                    .child(Input::new(&self.link_text).small().appearance(false)),
+            )
+            .child(
+                bare_icon_button(cx, "remove-link", IconName::Trash, false).on_click(cx.listener(
+                    move |this, _, window, cx| this.remove_link(source, target, window, cx),
+                )),
+            )
     }
 
     fn connector_handle(
@@ -2211,7 +2300,6 @@ impl Workspace {
             Panel::RenameSpace(_) => "Rename space",
             Panel::DeleteSpace(_) => "Delete space",
             Panel::Card(_) => "Info",
-            Panel::Link(_, _) => "Block link",
         };
         let mut section = div()
             .id("inspector")
@@ -2276,52 +2364,6 @@ impl Workspace {
                             .on_click(cx.listener(move |this, _, window, cx| this.delete_space(id, window, cx))),
                     );
                 }
-            }
-            Panel::Link(source, target) => {
-                for (role, id) in [("From", source), ("To", target)] {
-                    if let Some(card) = self.space().cards.iter().find(|card| card.id == id) {
-                        section = section.child(
-                            div()
-                                .mb_2()
-                                .text_sm()
-                                .child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(colors.muted_foreground)
-                                        .child(role),
-                                )
-                                .child(excerpt(card.content.label(), 80)),
-                        );
-                    }
-                }
-                section = section
-                    .child(Textarea::new(&self.link_text).h(px(108.)))
-                    .child(
-                        div()
-                            .mt_2()
-                            .flex()
-                            .gap_2()
-                            .child(button(cx, "save-link", "Save link", true).on_click(
-                                cx.listener(move |this, _, window, cx| {
-                                    this.save_link(source, target, window, cx)
-                                }),
-                            ))
-                            .when(
-                                self.space()
-                                    .links
-                                    .iter()
-                                    .any(|link| link.source == source && link.target == target),
-                                |row| {
-                                    row.child(
-                                        button(cx, "remove-link", "Remove", false)
-                                            .text_color(colors.danger)
-                                            .on_click(cx.listener(move |this, _, window, cx| {
-                                                this.remove_link(source, target, window, cx)
-                                            })),
-                                    )
-                                },
-                            ),
-                    );
             }
             Panel::Card(id) => {
                 if let Some(card) = self.space().cards.iter().find(|card| card.id == id) {
@@ -2638,6 +2680,8 @@ impl Render for Workspace {
             .on_action(cx.listener(|this, _: &Dismiss, window, cx| {
                 if this.chat_open && this.chat.read(cx).is_running() {
                     this.chat.update(cx, |chat, cx| chat.cancel(cx));
+                } else if this.link_edit.is_some() {
+                    this.cancel_link_edit(window, cx);
                 } else if this.link_source.take().is_some() {
                     this.report(false, "Link cancelled", cx);
                 } else if this.panel != Panel::Closed {
