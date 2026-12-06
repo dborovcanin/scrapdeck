@@ -98,22 +98,18 @@ pub fn add_to_canvas(store: &Store, id: i64) -> anyhow::Result<String> {
 }
 
 fn append(store: &Store, entries: Vec<Capture>) -> anyhow::Result<String> {
-    let mut spaces = store.load()?;
-    if spaces.is_empty() {
-        spaces.push(store.create("Inbox".into())?);
-    }
-    let active = store.active()?;
-    let space = spaces
-        .iter()
-        .find(|space| Some(space.id) == active)
-        .unwrap_or(&spaces[0]);
-    for entry in entries {
-        let id = uuid::Uuid::new_v4();
-        let at = Utc::now();
-        let content = entry.into_content(store, id)?;
-        store.append(space.id, id, at, content, None)?;
-    }
-    Ok(space.name.clone())
+    let (canvas, name) = store.capture_canvas()?;
+    let at = Utc::now();
+    let captures = entries
+        .into_iter()
+        .map(|entry| {
+            let id = uuid::Uuid::new_v4();
+            let content = entry.into_content(store, id)?;
+            Ok((id, content))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    store.append_captures(canvas, at, captures)?;
+    Ok(name)
 }
 
 impl Workspace {

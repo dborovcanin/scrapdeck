@@ -38,6 +38,13 @@ pub struct BlockLink {
     pub label: String,
 }
 
+pub struct CanvasPage {
+    pub name: String,
+    pub total_blocks: usize,
+    pub blocks: Vec<(Card, bool)>,
+    pub links: Vec<BlockLink>,
+}
+
 #[derive(Clone)]
 pub struct Card {
     pub id: Uuid,
@@ -277,6 +284,69 @@ impl Store {
         Ok(result)
     }
 
+    /// Reads a canvas summary and only its newest requested blocks.
+    pub fn canvas_page(&self, space: Uuid, limit: usize) -> Result<Option<CanvasPage>> {
+        let db = self.reader.lock().unwrap();
+        let tx = db.unchecked_transaction()?;
+        let space = space.to_string();
+        let metadata = tx
+            .query_row(
+                "SELECT name, (SELECT count(*) FROM cards WHERE space = ?1 AND deleted_seq IS NULL)
+             FROM spaces WHERE id = ?1",
+                [&space],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+            )
+            .optional()?;
+        let Some((name, total_blocks)) = metadata else {
+            return Ok(None);
+        };
+        let limit = limit.clamp(1, 200) as i64;
+        let mut cards = tx.prepare_cached(
+            "SELECT id, captured_at, content, x, y,
+                    EXISTS (SELECT 1 FROM favorites WHERE card = cards.id)
+             FROM cards WHERE space = ?1 AND deleted_seq IS NULL ORDER BY rowid DESC LIMIT ?2",
+        )?;
+        let mut notes =
+            tx.prepare_cached("SELECT seq, body FROM annotations WHERE card = ?1 ORDER BY seq")?;
+        let mut rows = cards.query(params![space, limit])?;
+        let mut blocks = Vec::new();
+        while let Some(row) = rows.next()? {
+            let annotations = notes
+                .query_map([row.get_ref(0)?.as_str()?], |note| {
+                    Ok(Annotation {
+                        id: note.get(0)?,
+                        body: note.get(1)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            blocks.push((read_card(row, annotations)?, row.get(5)?));
+        }
+        let mut links = tx.prepare_cached(
+            "WITH page AS (
+                SELECT id FROM cards WHERE space = ?1 AND deleted_seq IS NULL
+                ORDER BY rowid DESC LIMIT ?2
+             )
+             SELECT source, target, label FROM block_links
+             WHERE source IN (SELECT id FROM page) AND target IN (SELECT id FROM page)
+             ORDER BY rowid",
+        )?;
+        let mut rows = links.query(params![space, limit])?;
+        let mut included = Vec::new();
+        while let Some(row) = rows.next()? {
+            included.push(BlockLink {
+                source: Uuid::parse_str(row.get_ref(0)?.as_str()?)?,
+                target: Uuid::parse_str(row.get_ref(1)?.as_str()?)?,
+                label: row.get(2)?,
+            });
+        }
+        Ok(Some(CanvasPage {
+            name,
+            total_blocks: usize::try_from(total_blocks)?,
+            blocks,
+            links: included,
+        }))
+    }
+
     pub fn create(&self, name: String) -> Result<Space> {
         let id = Uuid::new_v4();
         self.db.lock().unwrap().execute(
@@ -341,6 +411,34 @@ impl Store {
             )
             .optional()?;
         Ok(id.map(|id| Uuid::parse_str(&id)).transpose()?)
+    }
+
+    /// The last selected canvas, with an Inbox created on first use.
+    pub fn capture_canvas(&self) -> Result<(Uuid, String)> {
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let target = tx
+            .query_row(
+                "SELECT id, name FROM spaces
+             ORDER BY (id = (SELECT value FROM preferences WHERE name = 'active_space')) DESC,
+                      rowid LIMIT 1",
+                [],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()?;
+        let target = if let Some((id, name)) = target {
+            (Uuid::parse_str(&id)?, name)
+        } else {
+            let id = Uuid::new_v4();
+            let name = "Inbox".to_owned();
+            tx.execute(
+                "INSERT INTO spaces (id, name) VALUES (?1, ?2)",
+                params![id.to_string(), name],
+            )?;
+            (id, name)
+        };
+        tx.commit()?;
+        Ok(target)
     }
 
     pub fn select(&self, id: Uuid) -> Result<()> {
@@ -720,13 +818,20 @@ impl Store {
     }
 
     pub fn timeline(&self, space: Uuid) -> Result<Vec<Event>> {
+        self.timeline_limited(space, None)
+    }
+
+    pub fn timeline_limited(&self, space: Uuid, limit: Option<usize>) -> Result<Vec<Event>> {
         let db = self.reader.lock().unwrap();
-        let mut statement = db.prepare(
+        let mut statement = db.prepare_cached(
             "SELECT card, occurred_at, description, kind
              FROM events WHERE space = ?1
-             ORDER BY occurred_at DESC, seq DESC",
+             ORDER BY occurred_at DESC, seq DESC LIMIT ?2",
         )?;
-        let mut rows = statement.query([space.to_string()])?;
+        let limit = limit
+            .and_then(|limit| i64::try_from(limit).ok())
+            .unwrap_or(-1);
+        let mut rows = statement.query(params![space.to_string(), limit])?;
         let mut result = Vec::new();
         while let Some(row) = rows.next()? {
             result.push(Event {
@@ -919,6 +1024,44 @@ fn event(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn canvas_page_keeps_only_visible_links_and_requested_blocks() -> Result<()> {
+        let library = tempfile::tempdir()?;
+        let store = Store::open(library.path().into())?;
+        let canvas = store.create("Target".into())?.id;
+        let other = store.create("Other".into())?.id;
+        let old = store.add_text(canvas, "old".into(), None)?;
+        let second = store.add_text(canvas, "second".into(), None)?;
+        let latest = store.add_text(canvas, "latest".into(), Some("detail".into()))?;
+        store.add_text(other, "unrelated".into(), None)?;
+        store.set_favorite(latest.id, true)?;
+        for source in [old.id, second.id] {
+            store.save_link(
+                canvas,
+                &BlockLink {
+                    source,
+                    target: latest.id,
+                    label: "points to".into(),
+                },
+            )?;
+        }
+        let page = store.canvas_page(canvas, 2)?.context("Canvas missing")?;
+        assert_eq!(page.total_blocks, 3);
+        assert_eq!(
+            page.blocks
+                .iter()
+                .map(|(card, _)| card.id)
+                .collect::<Vec<_>>(),
+            [latest.id, second.id]
+        );
+        assert_eq!(page.blocks[0].0.annotations[0].body, "detail");
+        assert!(page.blocks[0].1);
+        assert_eq!(page.links.len(), 1);
+        assert_eq!(page.links[0].source, second.id);
+        assert_eq!(store.timeline_limited(canvas, Some(1))?.len(), 1);
+        Ok(())
+    }
+
     #[test]
     fn invalid_member_rolls_back_mixed_selection_deletion() -> Result<()> {
         let library = tempfile::tempdir()?;

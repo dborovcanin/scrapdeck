@@ -162,7 +162,7 @@ impl Server {
 
     /// Resolves a canvas by ID or case-insensitive name, defaulting to the open canvas.
     fn canvas(&self, args: &Value) -> Result<Uuid> {
-        let canvases = self.store.canvases()?;
+        let canvases = self.store.canvas_names()?;
         let reference = args["canvas"]
             .as_str()
             .map(str::trim)
@@ -170,20 +170,20 @@ impl Server {
         let found = match reference {
             Some(value) => {
                 let value = value.to_lowercase();
-                canvases.iter().find(|canvas| {
-                    canvas.id.to_string() == value || canvas.name.to_lowercase() == value
-                })
+                canvases
+                    .iter()
+                    .find(|(id, name)| id.to_string() == value || name.to_lowercase() == value)
             }
             None => {
                 let open = self.scope.canvas.or(self.store.active()?);
                 canvases
                     .iter()
-                    .find(|canvas| Some(canvas.id) == open)
+                    .find(|(id, _)| Some(*id) == open)
                     .or(canvases.first())
             }
         };
         found
-            .map(|canvas| canvas.id)
+            .map(|(id, _)| *id)
             .filter(|id| self.visible(*id))
             .context("Canvas not found")
     }

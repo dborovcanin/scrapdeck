@@ -44,6 +44,18 @@ pub struct Canvas {
 }
 
 impl Store {
+    /// Canvas names in sidebar order, without counting or loading their contents.
+    pub fn canvas_names(&self) -> Result<Vec<(Uuid, String)>> {
+        let db = self.reader.lock().unwrap();
+        let mut statement = db.prepare_cached("SELECT id, name FROM spaces ORDER BY rowid")?;
+        let mut rows = statement.query([])?;
+        let mut names = Vec::new();
+        while let Some(row) = rows.next()? {
+            names.push((Uuid::parse_str(row.get_ref(0)?.as_str()?)?, row.get(1)?));
+        }
+        Ok(names)
+    }
+
     /// Every canvas with its live block and link counts, in sidebar order.
     pub fn canvases(&self) -> Result<Vec<Canvas>> {
         let db = self.reader.lock().unwrap();
@@ -149,7 +161,7 @@ impl Store {
                     "SELECT cards.id, cards.space, spaces.name, cards.content, cards.captured_at,
                         snippet(card_search, 0, '', '', '…', 18)
                      FROM card_search
-                     JOIN cards ON cards.rowid = card_search.rowid
+                     CROSS JOIN cards ON cards.rowid = card_search.rowid
                      JOIN spaces ON spaces.id = cards.space
                      WHERE card_search MATCH ?1 AND (?2 IS NULL OR cards.space = ?2)
                      ORDER BY bm25(card_search), cards.captured_at DESC LIMIT ?3",

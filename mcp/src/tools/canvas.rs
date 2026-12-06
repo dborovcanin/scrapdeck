@@ -84,9 +84,8 @@ pub fn call(server: &Server, name: &str, args: &Value) -> Result<Value> {
         "canvas_timeline" => {
             let canvas = server.canvas(args)?;
             let events: Vec<_> = store
-                .timeline(canvas)?
+                .timeline_limited(canvas, Some(limit(args, 50)))?
                 .into_iter()
-                .take(limit(args, 50))
                 .map(|event| {
                     let note = (event.kind == EventKind::Annotated).then_some(&event.description);
                     json!({"block": event.card, "at": event.at, "kind": event.kind,
@@ -101,28 +100,22 @@ pub fn call(server: &Server, name: &str, args: &Value) -> Result<Value> {
 
 fn read_canvas(server: &Server, args: &Value) -> Result<Value> {
     let id = server.canvas(args)?;
-    let space = server
+    let page = server
         .store
-        .load()?
-        .into_iter()
-        .find(|space| space.id == id)
+        .canvas_page(id, limit(args, 50))?
         .context("Canvas not found")?;
-    let blocks: Vec<_> = space.cards.iter().rev().take(limit(args, 50)).collect();
-    let favorites = server.store.favorites()?;
-    let included = |id: &Uuid| blocks.iter().any(|card| card.id == *id);
-    let links: Vec<_> = space
+    let links: Vec<_> = page
         .links
         .iter()
-        .filter(|link| included(&link.source) && included(&link.target))
         .map(|link| json!({"from": link.source, "to": link.target, "label": link.label}))
         .collect();
     Ok(json!({
-        "id": space.id,
-        "name": space.name,
-        "total_blocks": space.cards.len(),
-        "blocks": blocks
+        "id": id,
+        "name": page.name,
+        "total_blocks": page.total_blocks,
+        "blocks": page.blocks
             .iter()
-            .map(|card| summary(card, favorites.contains(&card.id)))
+            .map(|(card, favorite)| summary(card, *favorite))
             .collect::<Vec<_>>(),
         "links": links,
     }))
