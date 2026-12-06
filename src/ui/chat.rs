@@ -1,3 +1,4 @@
+use super::IconName;
 use crate::{
     agent::{Access, Provider, Scope, Tools, run_provider},
     store::{Space, Store},
@@ -5,10 +6,12 @@ use crate::{
 use gpui::prelude::*;
 use gpui::*;
 use gpui_component::{
-    ActiveTheme as _, Disableable as _, IndexPath, Sizable as _,
+    ActiveTheme as _, Disableable as _, Icon, IndexPath, Sizable as _,
     button::{Button, ButtonVariants as _},
     input::{InputEvent, Textarea, TextareaState},
+    scroll::{Scrollbar, ScrollbarMode},
     select::{Select, SelectState},
+    text::TextView,
 };
 use std::{
     collections::HashSet,
@@ -137,6 +140,19 @@ impl ChatPane {
             scroll: ScrollHandle::new(),
             open_source,
         }
+    }
+
+    /// Asks the workspace to keep an answer on the canvas.
+    fn save_turn(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(turn) = self.turns.get(index) else {
+            return;
+        };
+        cx.emit(SaveAnswer {
+            turn: index,
+            answer: turn.answer.to_string(),
+            note: format!("{} answer to: {}", turn.provider.label(), turn.question),
+            citations: turn.citations.iter().map(|(id, _)| *id).collect(),
+        });
     }
 
     pub fn mark_saved(&mut self, turn: usize, cx: &mut Context<Self>) {
@@ -327,18 +343,219 @@ impl Render for ChatPane {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let colors = cx.theme().colors;
         let busy = self.pending.is_some();
-        let mono = cx.theme().mono_font_family.clone();
-        let size = cx.theme().mono_font_size;
-        let prompt = |question: SharedString| {
+        // A pill for a turn's actions and sources: icon and label on one line, quiet until hovered.
+        let chip = |id: ElementId, icon: IconName, label: SharedString| {
             div()
+                .id(id)
                 .flex()
-                .gap_3()
+                .items_center()
+                .gap_1p5()
+                .px_2()
+                .py_0p5()
+                .rounded_md()
+                .text_xs()
+                .text_color(colors.muted_foreground)
+                .cursor_pointer()
+                .hover(|chip| chip.bg(colors.secondary).text_color(colors.foreground))
+                .child(Icon::new(icon).size_3p5())
+                .child(div().truncate().child(label))
+        };
+        let question = |text: SharedString| {
+            div()
                 .px_3()
                 .py_2()
+                .rounded_lg()
                 .bg(colors.secondary)
-                .child(div().flex_shrink_0().text_color(colors.primary).child("›"))
-                .child(div().min_w_0().flex_1().child(question))
+                .text_color(colors.foreground)
+                .whitespace_normal()
+                .child(text)
         };
+        let turns = self.turns.iter().enumerate().map(|(index, turn)| {
+            let answer = turn.answer.clone();
+            let save = if turn.saved {
+                chip(
+                    ("saved-answer", index).into(),
+                    IconName::Check,
+                    "Saved".into(),
+                )
+                .cursor_default()
+            } else {
+                chip(
+                    ("save-answer", index).into(),
+                    IconName::LayoutDashboard,
+                    "Save as block".into(),
+                )
+                .on_click(cx.listener(move |this, _, _, cx| this.save_turn(index, cx)))
+            };
+            let copy = chip(("copy-answer", index).into(), IconName::Copy, "Copy".into()).on_click(
+                move |_, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(answer.to_string()))
+                },
+            );
+            div()
+                .id(("chat-turn", index))
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(question(turn.question.clone()))
+                .child(
+                    div()
+                        .px_1()
+                        .text_xs()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(colors.primary)
+                        .child(turn.provider.label()),
+                )
+                .child(
+                    div().px_1().child(
+                        TextView::markdown(("chat-answer", index), turn.answer.clone())
+                            .selectable(true),
+                    ),
+                )
+                .child(div().flex().flex_wrap().gap_1().child(copy).child(save))
+                .when(!turn.citations.is_empty(), |turn_view| {
+                    turn_view.child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                div()
+                                    .px_1()
+                                    .text_xs()
+                                    .text_color(colors.muted_foreground)
+                                    .child("Sources"),
+                            )
+                            .children(turn.citations.iter().map(|(id, label)| {
+                                let (id, open) = (*id, self.open_source.clone());
+                                chip(
+                                    SharedString::from(format!("source-{id}")).into(),
+                                    IconName::Link,
+                                    label.clone().into(),
+                                )
+                                .max_w(px(220.))
+                                .on_click(move |_, window, cx| open(id, window, cx))
+                            })),
+                    )
+                })
+        });
+        let feed = div()
+            .id("chat-history")
+            .size_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.scroll)
+            .px_4()
+            .py_3()
+            .pr_5()
+            .flex()
+            .flex_col()
+            .gap_5()
+            .when(self.turns.is_empty() && !busy, |feed| {
+                feed.child(div().text_sm().text_color(colors.muted_foreground).child(
+                    "Ask about this canvas. Turn on Edits or Attachments for the next request.",
+                ))
+            })
+            .children(turns)
+            .when_some(self.pending.as_ref(), |feed, pending| {
+                let status = if pending.cancelled.load(Ordering::Relaxed) {
+                    "Cancelling…"
+                } else {
+                    "is working…"
+                };
+                feed.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .child(question(pending.question.clone().into()))
+                        .child(
+                            div()
+                                .px_1()
+                                .text_xs()
+                                .text_color(colors.muted_foreground)
+                                .child(format!("{} {status}", pending.provider.label())),
+                        ),
+                )
+            });
+        let toggle =
+            |id: &'static str, icon: IconName, label: &'static str, on: bool, tip: &'static str| {
+                Button::new(id)
+                    .xsmall()
+                    .when(on, |button| button.primary())
+                    .when(!on, |button| button.ghost())
+                    .icon(icon)
+                    .label(label)
+                    .tooltip(tip)
+                    .disabled(busy)
+            };
+        let send = if busy {
+            Button::new("cancel-chat")
+                .xsmall()
+                .label("Cancel")
+                .on_click(cx.listener(|this, _, _, cx| this.cancel(cx)))
+        } else {
+            Button::new("send-chat")
+                .xsmall()
+                .primary()
+                .icon(IconName::ArrowUp)
+                .label("Send")
+                .on_click(cx.listener(|_, _, _, cx| cx.emit(SendRequested)))
+        };
+        let composer = div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .rounded_lg()
+            .border_1()
+            .border_color(colors.border)
+            .bg(colors.secondary)
+            .p_2()
+            .child(
+                Textarea::new(&self.draft)
+                    .h(px(64.))
+                    .appearance(false)
+                    .bordered(false)
+                    .readonly(busy)
+                    .aria_label("Chat prompt"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(
+                        Select::new(&self.provider)
+                            .xsmall()
+                            .w(px(120.))
+                            .accessibility_label("Chat provider")
+                            .disabled(busy),
+                    )
+                    .child(toggle(
+                        "chat-write-access",
+                        IconName::SquarePen,
+                        "Edits",
+                        self.access.edits,
+                        "Let the agent add notes, annotations, links, and favorites for the next request",
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.access.edits = !this.access.edits;
+                        cx.notify();
+                    })))
+                    .child(toggle(
+                        "chat-attachment-access",
+                        IconName::Paperclip,
+                        "Attachments",
+                        self.access.excerpts,
+                        "Let the agent read small text attachments for the next request",
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.access.excerpts = !this.access.excerpts;
+                        cx.notify();
+                    })))
+                    .child(div().flex_1())
+                    .child(send),
+            );
         div()
             .id("chat-terminal")
             .size_full()
@@ -347,154 +564,51 @@ impl Render for ChatPane {
             .flex()
             .flex_col()
             .bg(colors.background)
-            .font_family(mono)
-            .text_size(size)
-            .line_height(px(21.))
+            .text_sm()
+            .when_some(self.scope.as_ref(), |pane, scope| {
+                let links = scope.records["links"].as_array().map_or(0, Vec::len);
+                pane.child(
+                    div()
+                        .px_4()
+                        .py_1p5()
+                        .border_b_1()
+                        .border_color(colors.border)
+                        .truncate()
+                        .text_xs()
+                        .text_color(colors.muted_foreground)
+                        .child(format!(
+                            "{}  ·  {}/{} blocks  ·  {links} links",
+                            scope.name,
+                            scope.sources.len(),
+                            scope.total
+                        )),
+                )
+            })
             .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_3()
-                    .px_4()
-                    .py_3()
-                    .border_b_1()
-                    .border_color(colors.border)
-                    .child(
-                        Select::new(&self.provider)
-                            .w(px(160.))
-                            .accessibility_label("Chat provider")
-                            .disabled(busy),
-                    )
-                    .when_some(self.scope.as_ref(), |header, scope| {
-                        let links = scope.records["links"].as_array().map_or(0, Vec::len);
-                        header.child(
-                            div()
-                                .min_w_0()
-                                .flex_1()
-                                .truncate()
-                                .text_xs()
-                                .text_color(colors.muted_foreground)
-                                .child(format!(
-                                    "{}  ·  {}/{} blocks  ·  {links} links",
-                                    scope.name,
-                                    scope.sources.len(),
-                                    scope.total
-                                )),
-                        )
-                    }),
+                div().relative().flex_1().min_h_0().child(feed).child(
+                    div().absolute().inset_0().child(
+                        Scrollbar::vertical(&self.scroll)
+                            .id("chat-scrollbar")
+                            .mode(ScrollbarMode::Always)
+                            .viewport_from_layout(),
+                    ),
+                ),
             )
             .child(
                 div()
-                    .id("chat-history")
-                    .flex_1()
-                    .min_h_0()
-                    .overflow_y_scroll()
-                    .track_scroll(&self.scroll)
-                    .p_4()
-                    .when(self.turns.is_empty() && !busy, |feed| {
-                        feed.child(
-                            div()
-                                .text_color(colors.muted_foreground)
-                                .child("Ask about this canvas. Enable edits or text attachments for the next request."),
-                        )
-                    })
-                    .children(self.turns.iter().enumerate().map(|(index, turn)| {
-                        let answer = turn.answer.clone();
-                        let save_answer = Button::new(("save-answer", index))
-                            .small()
-                            .ghost()
-                            .label(if turn.saved { "Saved" } else { "Save as block" })
-                            .tooltip("Keep this answer on the canvas, linked to its sources")
-                            .disabled(turn.saved)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let Some(turn) = this.turns.get(index) else {
-                                    return;
-                                };
-                                cx.emit(SaveAnswer {
-                                    turn: index,
-                                    answer: turn.answer.to_string(),
-                                    note: format!(
-                                        "{} answer to: {}",
-                                        turn.provider.label(),
-                                        turn.question
-                                    ),
-                                    citations: turn.citations.iter().map(|(id, _)| *id).collect(),
-                                });
-                            }));
-                        div()
-                            .id(("chat-turn", index))
-                            .mb_5()
-                            .child(prompt(turn.question.clone()))
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_between()
-                                    .mt_2()
-                                    .px_3()
-                                    .child(
-                                        div()
-                                            .text_color(colors.primary)
-                                            .child(format!("• {}", turn.provider.label())),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex()
-                                            .gap_1()
-                                            .child(save_answer)
-                                            .child(
-                                                Button::new("copy-answer")
-                                                    .small()
-                                                    .ghost()
-                                                    .label("Copy answer")
-                                                    .on_click(move |_, _, cx| {
-                                                        cx.write_to_clipboard(
-                                                            ClipboardItem::new_string(
-                                                                answer.to_string(),
-                                                            ),
-                                                        )
-                                                    }),
-                                            ),
-                                    ),
-                            )
-                            .child(div().px_3().mt_1().child(turn.answer.clone()))
-                            .child(div().flex().flex_wrap().gap_1().px_2().mt_2().children(
-                                turn.citations.iter().map(|(id, label)| {
-                                    let id = *id;
-                                    let open = self.open_source.clone();
-                                    Button::new(SharedString::from(format!("source-{id}")))
-                                        .small()
-                                        .ghost()
-                                        .label(label.clone())
-                                        .on_click(move |_, window, cx| open(id, window, cx))
-                                }),
-                            ))
-                    }))
-                    .when_some(self.pending.as_ref(), |feed, pending| {
-                        let status = if pending.cancelled.load(Ordering::Relaxed) {
-                            "Cancelling…"
-                        } else {
-                            "Working…"
-                        };
-                        feed.child(prompt(pending.question.clone().into())).child(
-                            div()
-                                .px_3()
-                                .py_2()
-                                .text_color(colors.muted_foreground)
-                                .child(format!("• {}  {status}", pending.provider.label())),
-                        )
-                    }),
-            )
-            .child(
-                div()
-                    .px_4()
-                    .py_3()
+                    .px_3()
+                    .pt_2()
+                    .pb_2()
                     .border_t_1()
                     .border_color(colors.border)
-                    .when_some(self.status.as_ref(), |composer, (error, message)| {
-                        composer.child(
+                    .flex()
+                    .flex_col()
+                    .gap_1p5()
+                    .when_some(self.status.as_ref(), |footer, (error, message)| {
+                        footer.child(
                             div()
-                                .mb_2()
+                                .px_1()
+                                .text_xs()
                                 .text_color(if *error {
                                     colors.danger
                                 } else {
@@ -503,85 +617,24 @@ impl Render for ChatPane {
                                 .child(message.clone()),
                         )
                     })
-                    .when(!busy, |composer| composer.child(
-                        div().flex().flex_wrap().gap_2().mb_2()
-                            .child(Button::new("chat-write-access").small().outline()
-                                .label(if self.access.edits { "Canvas edits on" } else { "Canvas edits off" })
-                                .tooltip("Allow edits to this canvas for the next request")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.access.edits = !this.access.edits;
-                                    cx.notify();
-                                })))
-                            .child(Button::new("chat-attachment-access").small().outline()
-                                .label(if self.access.excerpts { "Text attachments on" } else { "Text attachments off" })
-                                .tooltip("Allow the provider to read small text attachments for the next request")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.access.excerpts = !this.access.excerpts;
-                                    cx.notify();
-                                })))
-                    ))
-                    .child(
-                        div()
-                            .flex()
-                            .gap_2()
-                            .items_start()
-                            .rounded_md()
-                            .border_1()
-                            .border_color(colors.border)
-                            .bg(colors.secondary)
-                            .p_2()
-                            .child(div().ml_1().text_color(colors.primary).child("›"))
-                            .child(
-                                div().flex_1().min_w_0().child(
-                                    Textarea::new(&self.draft)
-                                        .h(px(58.))
-                                        .appearance(false)
-                                        .bordered(false)
-                                        .readonly(busy)
-                                        .aria_label("Chat prompt"),
-                                ),
-                            )
-                            .when(busy, |prompt| {
-                                prompt.child(
-                                    Button::new("cancel-chat")
-                                        .small()
-                                        .label("Cancel")
-                                        .on_click(cx.listener(|this, _, _, cx| this.cancel(cx))),
-                                )
-                            })
-                            .when(!busy, |prompt| {
-                                prompt.child(
-                                    Button::new("send-chat")
-                                        .primary()
-                                        .small()
-                                        .label("Send")
-                                        .on_click(
-                                            cx.listener(|_, _, _, cx| cx.emit(SendRequested)),
-                                        ),
-                                )
-                            }),
-                    )
+                    .child(composer)
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .justify_between()
-                            .mt_2()
+                            .px_1()
                             .text_xs()
                             .text_color(colors.muted_foreground)
-                            .gap_2()
                             .child(div().min_w_0().truncate().child(if busy {
-                                "Esc to cancel"
+                                "Esc cancels"
                             } else {
                                 "Enter sends · Shift+Enter adds a line"
                             }))
-                            .when(!busy, |actions| {
-                                actions.child(
-                                    Button::new("copy-chat")
+                            .when(!busy, |hints| {
+                                hints.child(
+                                    chip("copy-chat".into(), IconName::Copy, "Copy prompt".into())
                                         .flex_shrink_0()
-                                        .ghost()
-                                        .small()
-                                        .label("Copy prompt")
                                         .on_click(
                                             cx.listener(|this, _, _, cx| this.copy_prompt(cx)),
                                         ),
