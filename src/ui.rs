@@ -1276,6 +1276,7 @@ impl Workspace {
                             .ghost()
                             .small()
                             .size(px((24. * zoom).max(14.)))
+                            .p_0()
                             .label("ⓘ")
                             .accessibility_label("Block info")
                             .tooltip("Block info")
