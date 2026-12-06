@@ -665,8 +665,9 @@ impl Workspace {
     fn toggle_clipboard(&mut self, _: &mut Window, _: &mut Context<Self>) {}
 
     fn send_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.chat
-            .update(cx, |chat, cx| chat.send(self.space(), window, cx));
+        self.chat.update(cx, |chat, cx| {
+            chat.send(self.space(), self.store.clone(), window, cx)
+        });
     }
 
     fn toggle_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {

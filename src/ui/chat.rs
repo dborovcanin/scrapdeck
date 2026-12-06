@@ -1,6 +1,6 @@
 use crate::{
     agent::{Provider, Scope, Tools, run_provider},
-    store::Space,
+    store::{Space, Store},
 };
 use gpui::prelude::*;
 use gpui::*;
@@ -11,6 +11,7 @@ use gpui_component::{
     select::{Select, SelectState},
 };
 use std::{
+    collections::HashSet,
     rc::Rc,
     sync::{
         Arc,
@@ -23,6 +24,28 @@ struct Turn {
     question: SharedString,
     answer: SharedString,
     provider: Provider,
+    citations: Vec<(Uuid, String)>,
+}
+
+fn resolve_citations(store: &Store, canvas: Uuid, answer: &str) -> Vec<(Uuid, String)> {
+    let mut seen = HashSet::new();
+    answer
+        .split(|character: char| character != '-' && !character.is_alphanumeric())
+        .filter_map(|token| Uuid::parse_str(token).ok())
+        .filter(|&id| seen.insert(id))
+        .take(64)
+        .filter_map(|id| {
+            let block = store
+                .block(id)
+                .ok()
+                .flatten()
+                .filter(|block| block.canvas == canvas)?;
+            Some((
+                id,
+                scrapdeck_core::search::title(block.card.content.label()),
+            ))
+        })
+        .collect()
 }
 
 impl Turn {
@@ -127,7 +150,13 @@ impl ChatPane {
         }
     }
 
-    pub fn send(&mut self, space: &Space, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn send(
+        &mut self,
+        space: &Space,
+        store: Store,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.pending.is_some() {
             return;
         }
@@ -155,6 +184,7 @@ impl ChatPane {
             .copied()
             .unwrap_or(Provider::Codex);
         let tools = Tools::for_canvas(scope.id);
+        let canvas = scope.id;
         let prompt = scope.prompt(
             &question,
             self.turns.iter().map(Turn::pair),
@@ -166,7 +196,11 @@ impl ChatPane {
         match std::thread::Builder::new()
             .name("scrapdeck-chat".into())
             .spawn(move || {
-                let answer = run_provider(provider, &prompt, tools.as_ref(), &cancel);
+                let answer =
+                    run_provider(provider, &prompt, tools.as_ref(), &cancel).map(|answer| {
+                        let citations = resolve_citations(&store, canvas, &answer);
+                        (answer, citations)
+                    });
                 let _ = sender.send_blocking(answer);
             }) {
             Ok(_) => {}
@@ -192,10 +226,11 @@ impl ChatPane {
                     return;
                 };
                 match result {
-                    Ok(Ok(answer)) => this.turns.push(Turn {
+                    Ok(Ok((answer, citations))) => this.turns.push(Turn {
                         question: pending.question.into(),
                         answer: answer.into(),
                         provider,
+                        citations,
                     }),
                     failure => {
                         let message = failure.ok().and_then(Result::err).map_or_else(
@@ -310,11 +345,6 @@ impl Render for ChatPane {
                         )
                     })
                     .children(self.turns.iter().enumerate().map(|(index, turn)| {
-                        let citations = self
-                            .scope
-                            .iter()
-                            .flat_map(|scope| scope.sources.iter())
-                            .filter(|(id, _)| turn.answer.contains(&id.to_string()));
                         let answer = turn.answer.clone();
                         div()
                             .id(("chat-turn", index))
@@ -346,7 +376,7 @@ impl Render for ChatPane {
                             )
                             .child(div().px_3().mt_1().child(turn.answer.clone()))
                             .child(div().flex().flex_wrap().gap_1().px_2().mt_2().children(
-                                citations.map(|(id, label)| {
+                                turn.citations.iter().map(|(id, label)| {
                                     let id = *id;
                                     let open = self.open_source.clone();
                                     Button::new(SharedString::from(format!("source-{id}")))
@@ -459,5 +489,47 @@ impl Render for ChatPane {
                             }),
                     ),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Scope, Store, resolve_citations};
+
+    #[test]
+    fn resolves_sources_outside_the_snapshot_only_on_the_current_canvas() -> anyhow::Result<()> {
+        let library = tempfile::tempdir()?;
+        let store = Store::open(library.path().to_owned())?;
+        let canvas = store.create("Current".into())?.id;
+        let other = store.create("Other".into())?.id;
+        let old = store.add_text(canvas, "Older evidence".into(), None)?;
+        for index in 0..35 {
+            store.add_text(canvas, format!("Newer capture {index}"), None)?;
+        }
+        let space = store
+            .load()?
+            .into_iter()
+            .find(|space| space.id == canvas)
+            .unwrap();
+        assert!(
+            !Scope::from_space(&space)
+                .sources
+                .iter()
+                .any(|(id, _)| *id == old.id)
+        );
+        let added = store.add_text(canvas, "Just added".into(), None)?;
+        let unrelated = store.add_text(other, "Unrelated".into(), None)?;
+        let answer = format!(
+            "[{}], block:{}, {}, {}",
+            old.id, added.id, unrelated.id, old.id
+        );
+        assert_eq!(
+            resolve_citations(&store, canvas, &answer),
+            vec![
+                (old.id, "Older evidence".into()),
+                (added.id, "Just added".into())
+            ],
+        );
+        Ok(())
     }
 }
