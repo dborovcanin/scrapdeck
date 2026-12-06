@@ -1,15 +1,14 @@
-#[path = "diagram.rs"]
+mod chat;
 mod diagram;
 
 #[cfg(target_os = "linux")]
-#[path = "history.rs"]
 mod history;
 
 use crate::{
-    chat::ChatPane,
     store::{self, BlockLink, Card, Content, Event, MAX_ZOOM, MIN_ZOOM, Space, Store, Timestamp},
     theme::ThemePreference,
 };
+use chat::ChatPane;
 use chrono::{Local, Utc};
 use gpui::prelude::*;
 use gpui::*;
