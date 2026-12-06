@@ -363,6 +363,7 @@ pub struct Workspace {
     group_shift: Option<Point<Pixels>>,
     pending: Vec<(Uuid, Uuid, Point<Pixels>)>,
     saving_annotation: bool,
+    saving_answer: bool,
     changing_deletion: bool,
     creating: bool,
     deleting_space: bool,
@@ -530,6 +531,7 @@ impl Workspace {
             group_shift: None,
             pending: Vec::new(),
             saving_annotation: false,
+            saving_answer: false,
             changing_deletion: false,
             creating: false,
             deleting_space: false,
@@ -605,6 +607,7 @@ impl Workspace {
 
     fn ready_reload_revision(&self) -> Option<(u64, u64)> {
         (self.pending.is_empty()
+            && !self.saving_answer
             && !self.clipboard_saving
             && !self.saving_annotation
             && !self.changing_deletion
@@ -681,6 +684,7 @@ impl Workspace {
             return false;
         }
         if self.pending.is_empty()
+            && !self.saving_answer
             && !self.clipboard_saving
             && !self.writer.is_pending()
             && !self.saving_annotation
@@ -770,6 +774,11 @@ impl Workspace {
 
     /// Keeps a chat answer on its canvas as a block linked to the blocks it cites.
     fn save_answer(&mut self, request: &chat::SaveAnswer, window: &Window, cx: &mut Context<Self>) {
+        if self.saving_answer || self.changing_deletion || self.deleting_space {
+            self.report(false, "Wait for the current canvas change to finish.", cx);
+            return;
+        }
+        self.saving_answer = true;
         let canvas = self.space().id;
         let (turn, text, note) = (request.turn, request.answer.clone(), request.note.clone());
         let cites = request.citations.clone();
@@ -779,21 +788,25 @@ impl Workspace {
             .submit(move |store| store.append_answer(canvas, text, note, &cites));
         cx.spawn_in(window, async move |this, cx| {
             let result = reply.recv().await.unwrap_or_else(|error| Err(error.into()));
-            let _ = this.update(cx, |this, cx| match result {
-                Ok((card, links)) => {
-                    let id = card.id;
-                    if let Some(space) = this.spaces.iter_mut().find(|space| space.id == canvas) {
-                        space.cards.push(card);
-                        space.links.extend(links);
+            let _ = this.update(cx, |this, cx| {
+                this.saving_answer = false;
+                match result {
+                    Ok((card, links)) => {
+                        let id = card.id;
+                        if let Some(space) = this.spaces.iter_mut().find(|space| space.id == canvas)
+                        {
+                            space.cards.push(card);
+                            space.links.extend(links);
+                        }
+                        this.undo.record(canvas, undo::Change::Add(vec![id]));
+                        this.chat.update(cx, |chat, cx| chat.mark_saved(turn, cx));
+                        if this.space().id == canvas {
+                            this.reveal_card(id);
+                        }
+                        this.report(false, "Answer saved as a block", cx);
                     }
-                    this.undo.record(canvas, undo::Change::Add(vec![id]));
-                    this.chat.update(cx, |chat, cx| chat.mark_saved(turn, cx));
-                    if this.space().id == canvas {
-                        this.reveal_card(id);
-                    }
-                    this.report(false, "Answer saved as a block", cx);
+                    Err(error) => this.report(true, format!("{error:#}"), cx),
                 }
-                Err(error) => this.report(true, format!("{error:#}"), cx),
             });
         })
         .detach();
@@ -3708,6 +3721,7 @@ mod tests {
                 cx.spawn(async move |cx| {
                     let result = async {
                         window.update(cx, |view, window, cx| {
+                            view.record(super::undo::Change::Add(vec![evidence.id]));
                             let request = super::chat::SaveAnswer {
                                 turn: 0,
                                 answer: "It holds because of the evidence.".into(),
@@ -3715,7 +3729,10 @@ mod tests {
                                 citations: vec![evidence.id],
                             };
                             view.save_answer(&request, window, cx);
-                        })?;
+                            view.undo_step(false, window, cx);
+                            anyhow::ensure!(view.saving_answer && !view.changing_deletion);
+                            anyhow::Ok(())
+                        })??;
                         cx.background_executor()
                             .timer(Duration::from_millis(150))
                             .await;
@@ -3725,6 +3742,14 @@ mod tests {
                             anyhow::ensure!(space.links.len() == 1);
                             anyhow::ensure!(space.links[0].target == evidence.id);
                             view.undo_step(false, window, cx);
+                            let request = super::chat::SaveAnswer {
+                                turn: 0,
+                                answer: "Second answer.".into(),
+                                note: "Codex answer to: why?".into(),
+                                citations: vec![evidence.id],
+                            };
+                            view.save_answer(&request, window, cx);
+                            anyhow::ensure!(view.changing_deletion && !view.saving_answer);
                             anyhow::Ok(())
                         })??;
                         cx.background_executor()

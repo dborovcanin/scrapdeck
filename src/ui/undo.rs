@@ -169,6 +169,7 @@ impl Workspace {
 
     pub(super) fn can_change_canvas(&self) -> bool {
         !self.changing_deletion
+            && !self.saving_answer
             && !self.saving_annotation
             && !self.deleting_space
             && !self.clipboard_saving

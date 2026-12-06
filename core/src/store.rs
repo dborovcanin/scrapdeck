@@ -555,13 +555,13 @@ impl Store {
         Ok((due, None))
     }
 
-    /// Clears a delivered reminder, unless it was moved to another time meanwhile.
-    pub fn complete_reminder(&self, card: Uuid, due: Timestamp) -> Result<()> {
-        self.db.lock().unwrap().execute(
+    /// Takes a due reminder for delivery if it still exists at the selected time.
+    pub fn claim_reminder(&self, card: Uuid, due: Timestamp) -> Result<bool> {
+        let claimed = self.db.lock().unwrap().execute(
             "DELETE FROM reminders WHERE card = ?1 AND due_at = ?2",
             params![card.to_string(), stamp(due)],
         )?;
-        Ok(())
+        Ok(claimed == 1)
     }
 
     pub fn set_zoom(&self, space: Uuid, zoom: f32) -> Result<()> {
@@ -1169,10 +1169,17 @@ mod tests {
         // Moving a reminder before it is cleared keeps the new time.
         let first = due[0].due;
         store.set_reminder(canvas, soon.id, now + chrono::Duration::days(1))?;
-        store.complete_reminder(soon.id, first)?;
+        assert!(!store.claim_reminder(soon.id, first)?);
         assert_eq!(store.reminders()?.len(), 2);
+        store.set_reminder(canvas, soon.id, first)?;
         store.cancel_reminder(soon.id)?;
+        assert!(!store.claim_reminder(soon.id, first)?);
+        store.set_reminder(canvas, soon.id, first)?;
+        assert!(store.claim_reminder(soon.id, first)?);
+        assert!(!store.claim_reminder(soon.id, first)?);
+        let later_due = store.reminders()?[&later.id];
         store.delete_card(canvas, later.id)?;
+        assert!(!store.claim_reminder(later.id, later_due)?);
         assert!(store.reminders()?.is_empty());
         assert!(store.set_reminder(canvas, later.id, now).is_err());
         Ok(())

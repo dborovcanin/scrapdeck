@@ -24,15 +24,28 @@ pub fn start(store: store::Store, cx: &mut App) {
                 .background_spawn(async move { checking.due_reminders(now) })
                 .await;
             let next = match checked {
-                Ok((due, next)) => {
+                Ok((due, mut next)) => {
                     for reminder in due {
-                        notify(&reminder, opened.clone());
-                        let (card, at, done) = (reminder.card, reminder.due, reader.clone());
-                        let completed = cx
-                            .background_spawn(async move { done.complete_reminder(card, at) })
+                        let (card, at) = (reminder.card, reminder.due);
+                        let (store, opened) = (reader.clone(), opened.clone());
+                        let claimed = cx
+                            .background_spawn(async move {
+                                let claimed = store.claim_reminder(card, at)?;
+                                if claimed {
+                                    notify(&reminder, opened);
+                                }
+                                anyhow::Ok(claimed)
+                            })
                             .await;
-                        if let Err(error) = completed {
-                            eprintln!("Scrapdeck: reminder: {error:#}");
+                        match claimed {
+                            Ok(true) => {}
+                            Ok(false) => continue,
+                            Err(error) => {
+                                eprintln!("Scrapdeck: reminder: {error:#}");
+                                let retry = Utc::now() + LONGEST_WAIT;
+                                next = Some(next.map_or(retry, |next| next.min(retry)));
+                                continue;
+                            }
                         }
                         cx.update(|cx| {
                             if let Some((window, workspace)) = workspace(cx) {
