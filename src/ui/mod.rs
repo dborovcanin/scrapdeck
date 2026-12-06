@@ -3300,6 +3300,8 @@ fn card_face(card: &Card, preview: Option<PathBuf>, selected: bool, zoom: f32, c
         })
         .bg(colors.secondary)
         .p(px(12. * zoom))
+        // A footer strip keeps the reminder and favourite marks clear of the content.
+        .pb(px(26. * zoom))
         .overflow_hidden();
     if zoom < DETAIL_ZOOM {
         return overview_face(face, card, preview, zoom);

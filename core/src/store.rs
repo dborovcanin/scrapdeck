@@ -13,8 +13,9 @@ use std::{
 use uuid::Uuid;
 
 pub const MIN_ZOOM: f32 = 0.125;
-pub const BLOCK_WIDTH: f32 = 214.;
-pub const BLOCK_HEIGHT: f32 = 166.;
+// Grown by less than BLOCK_GAP, so blocks laid out at the earlier size do not overlap.
+pub const BLOCK_WIDTH: f32 = 230.;
+pub const BLOCK_HEIGHT: f32 = 186.;
 pub const BLOCK_GAP: f32 = 23.;
 const STALE_IMPORT: std::time::Duration = std::time::Duration::from_secs(600);
 pub const MAX_ZOOM: f32 = 2.0;
