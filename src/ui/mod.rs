@@ -1223,7 +1223,8 @@ impl Workspace {
                 );
             }
         }
-        let single = batch.len() == 1;
+        // A pasted block opens for annotation. A dropped one stays out of the way.
+        let single = batch.len() == 1 && dropped.is_none();
         let store = self.store.clone();
         let (sender, receiver) = async_channel::bounded(batch.len());
         cx.background_spawn(async move {
