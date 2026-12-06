@@ -240,7 +240,7 @@ fn open_workspace(store: &store::Store, cx: &mut App) -> Result<()> {
 #[cfg(unix)]
 fn listen(root: &std::path::Path) -> Result<(Socket, async_channel::Receiver<Signal>)> {
     use std::{io::Read as _, os::unix::net::UnixListener, time::Duration};
-    let path = root.join(scrapdeck_core::library::SOCKET);
+    let path = scrapdeck_core::library::socket(root);
     match std::fs::symlink_metadata(&path) {
         Ok(metadata) => {
             use std::os::unix::fs::FileTypeExt;
@@ -286,7 +286,7 @@ impl Drop for Socket {
 #[cfg(unix)]
 fn summon(root: &std::path::Path, history: bool) -> Result<()> {
     use std::{io::Write as _, os::unix::net::UnixStream, time::Duration};
-    let socket = root.join(scrapdeck_core::library::SOCKET);
+    let socket = scrapdeck_core::library::socket(root);
     for _ in 0..30 {
         if let Ok(mut connection) = UnixStream::connect(&socket) {
             let signal = if history {
