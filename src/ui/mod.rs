@@ -10,6 +10,7 @@ mod history;
 #[cfg(target_os = "linux")]
 pub mod picker;
 mod search;
+mod selection;
 mod undo;
 mod writer;
 
@@ -60,15 +61,17 @@ actions!(
         TogglePan,
         FitCanvas,
         Undo,
-        Redo
+        Redo,
+        SelectAll,
+        DeleteSelection
     ]
 );
 
 pub fn bind_keys(cx: &mut App) {
-    let (undo, redo, redo_alt) = if cfg!(target_os = "macos") {
-        ("cmd-z", "cmd-shift-z", "cmd-y")
+    let (undo, redo, redo_alt, select_all) = if cfg!(target_os = "macos") {
+        ("cmd-z", "cmd-shift-z", "cmd-y", "cmd-a")
     } else {
-        ("ctrl-z", "ctrl-shift-z", "ctrl-y")
+        ("ctrl-z", "ctrl-shift-z", "ctrl-y", "ctrl-a")
     };
     let (paste, force_paste, compose, submit, find, link, favorite) = if cfg!(target_os = "macos") {
         (
@@ -112,6 +115,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(undo, Undo, Some("Scrapdeck")),
         KeyBinding::new(redo, Redo, Some("Scrapdeck")),
         KeyBinding::new(redo_alt, Redo, Some("Scrapdeck")),
+        KeyBinding::new(select_all, SelectAll, Some("ScrapdeckCanvas")),
+        KeyBinding::new("delete", DeleteSelection, Some("ScrapdeckCanvas")),
+        KeyBinding::new("backspace", DeleteSelection, Some("ScrapdeckCanvas")),
     ]);
 }
 
@@ -323,6 +329,11 @@ pub struct Workspace {
     /// The link whose label is being typed in place on the canvas.
     link_edit: Option<(Uuid, Uuid)>,
     undo: undo::UndoHistory,
+    /// Selected blocks on the active canvas, in the order they were selected.
+    selected: Vec<Uuid>,
+    selection_box: Option<selection::SelectionBox>,
+    /// How far the selection has moved during a drag, in canvas units.
+    group_shift: Option<Point<Pixels>>,
     pending: Vec<(Uuid, Uuid, Point<Pixels>)>,
     saving_annotation: bool,
     changing_deletion: bool,
@@ -455,6 +466,9 @@ impl Workspace {
             link_text,
             link_edit: None,
             undo: undo::UndoHistory::default(),
+            selected: Vec::new(),
+            selection_box: None,
+            group_shift: None,
             pending: Vec::new(),
             saving_annotation: false,
             changing_deletion: false,
@@ -518,9 +532,16 @@ impl Workspace {
         let stale_edit = self
             .link_edit
             .is_some_and(|(source, target)| stale(&source) || stale(&target));
+        let selected: Vec<Uuid> = self
+            .selected
+            .iter()
+            .copied()
+            .filter(|id| !stale(id))
+            .collect();
         if self.link_source.as_ref().is_some_and(stale) {
             self.link_source = None;
         }
+        self.selected = selected;
         if stale_edit {
             self.link_edit = None;
         }
@@ -599,6 +620,7 @@ impl Workspace {
             return;
         }
         self.active = index;
+        self.selected.clear();
         if self.chat_open {
             self.chat
                 .update(cx, |chat, cx| chat.set_space(self.space(), window, cx));
@@ -890,18 +912,6 @@ impl Workspace {
         self.report(false, "Choose a target block · Esc to cancel", cx);
     }
 
-    fn select_card(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(source) = self.link_source {
-            if source == id {
-                return;
-            }
-            self.link_source = None;
-            self.connect(source, id, window, cx);
-        } else {
-            self.set_panel(Panel::Card(id), window, cx);
-        }
-    }
-
     fn connect_block(
         &mut self,
         link: &ConnectBlock,
@@ -1116,6 +1126,7 @@ impl Workspace {
                     }
                 } else {
                     space.cards.retain(|card| !changed.contains(&card.id));
+                    this.selected.retain(|id| !changed.contains(id));
                     if active && this.link_source.is_some_and(|id| changed.contains(&id)) {
                         this.link_source = None;
                     }
@@ -1467,24 +1478,7 @@ impl Workspace {
             self.viewport.get(),
             card_size(self.space().zoom),
         ));
-        let x = f32::from(position.x);
-        let y = f32::from(position.y);
-        let (space, id) = (moving.space, moving.id);
-        self.writer
-            .write(move |store| store.move_card(space, id, x, y));
-        if let Some(card) = self.spaces[self.active]
-            .cards
-            .iter_mut()
-            .find(|card| card.id == id)
-        {
-            let before = (card.x, card.y);
-            card.x = x;
-            card.y = y;
-            if before != (x, y) {
-                self.record(undo::Change::Move(vec![(id, before, (x, y))]));
-            }
-        }
-        cx.notify();
+        self.move_group(moving, position, cx);
     }
 
     fn open(&mut self, id: Uuid, cx: &mut Context<Self>) {
@@ -1668,6 +1662,13 @@ impl Workspace {
             .on_action(cx.listener(|this, _: &CaptureClipboard, window, cx| this.paste(window, cx)))
             .on_action(cx.listener(|this, _: &TogglePan, window, cx| this.toggle_pan(window, cx)))
             .on_action(cx.listener(|this, _: &FitCanvas, _, cx| this.fit_canvas(cx)))
+            .on_action(cx.listener(|this, _: &SelectAll, _, cx| this.select_all(cx)))
+            .on_action(cx.listener(|this, _: &DeleteSelection, window, cx| {
+                this.delete_selection(window, cx)
+            }))
+            .on_drag_move(cx.listener(|this, event: &DragMoveEvent<MoveCard>, _, cx| {
+                this.track_group(event, cx)
+            }))
             .capture_any_mouse_down(cx.listener(|this, event: &MouseDownEvent, window, cx| {
                 if event.button == MouseButton::Middle
                     || (this.pan_mode && event.button == MouseButton::Left)
@@ -1678,11 +1679,13 @@ impl Workspace {
             }))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, window, cx| {
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
                     this.focus.focus(window, cx);
+                    this.start_box(event);
                 }),
             )
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                this.drag_box(event, cx);
                 if let Some(pan) = &this.pan {
                     if event.pressed_button == Some(pan.button) {
                         this.view_offsets
@@ -1695,11 +1698,17 @@ impl Workspace {
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| this.stop_pan(MouseButton::Left, cx)),
+                cx.listener(|this, _, _, cx| {
+                    this.end_box(cx);
+                    this.stop_pan(MouseButton::Left, cx)
+                }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| this.stop_pan(MouseButton::Left, cx)),
+                cx.listener(|this, _, _, cx| {
+                    this.end_box(cx);
+                    this.stop_pan(MouseButton::Left, cx)
+                }),
             )
             .on_mouse_up(
                 MouseButton::Middle,
@@ -1801,7 +1810,8 @@ impl Workspace {
             )
             .child(connectors)
             .children(space.cards.iter().filter_map(|card| {
-                let position = offset + point(px(card.x * zoom), px(card.y * zoom));
+                let shift = self.group_offset(card.id, cx);
+                let position = offset + (point(px(card.x), px(card.y)) + shift) * zoom;
                 in_view(position).then(|| self.tile(card, position, cx))
             }))
             .when(
@@ -1815,6 +1825,7 @@ impl Workspace {
                 },
             )
             .child(labels)
+            .children(self.render_box(cx))
             .children(waiting.filter_map(|(owner, id, position)| {
                 let position = offset + *position * zoom;
                 in_view(position).then(|| {
@@ -1861,9 +1872,9 @@ impl Workspace {
         let colors = cx.theme().colors;
         let zoom = space.zoom;
         let mut lines = Vec::new();
-        let moving = self.dragged_card.get().filter(|_| cx.has_active_drag());
+        let moving = self.moving_group(cx);
         for (link, route) in space.links.iter().zip(cache.get(space)) {
-            if moving.is_some_and(|id| id == link.source || id == link.target) {
+            if moving.contains(&link.source) || moving.contains(&link.target) {
                 continue;
             }
             let Some(route) = route else { continue };
@@ -2049,7 +2060,9 @@ impl Workspace {
     ) -> impl IntoElement + use<> {
         let colors = cx.theme().colors;
         let id = card.id;
-        let selected = self.panel == Panel::Card(id) || self.link_source == Some(id);
+        let selected = self.selected.contains(&id)
+            || self.panel == Panel::Card(id)
+            || self.link_source == Some(id);
         let space = self.space().id;
         let zoom = self.space().zoom;
         let workspace = cx.weak_entity();
@@ -2088,7 +2101,9 @@ impl Workspace {
                         .child(Icon::new(IconName::StarFill).size(px((14. * zoom).max(10.)))),
                 )
             })
-            .on_click(cx.listener(move |this, _, window, cx| this.select_card(id, window, cx)))
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                this.click_card(id, event, window, cx)
+            }))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, event: &MouseDownEvent, _, _| {
@@ -2139,6 +2154,11 @@ impl Workspace {
                                 .find(|card| card.id == id)
                                 .map(|card| (card.clone(), workspace.preview_path(card)));
                             let offset = workspace.view_offset(space);
+                            let group = if workspace.selected.contains(&id) {
+                                workspace.selected.clone()
+                            } else {
+                                Vec::new()
+                            };
                             let other_blocks = workspace.space().links.iter().filter_map(|link| {
                                 if link.source == id {
                                     Some((link.target, true))
@@ -2154,7 +2174,8 @@ impl Workspace {
                                         .space()
                                         .cards
                                         .iter()
-                                        .find(|card| card.id == peer)?;
+                                        .find(|card| card.id == peer)
+                                        .filter(|peer| !group.contains(&peer.id))?;
                                     Some((
                                         peer.id,
                                         offset + point(px(peer.x * zoom), px(peer.y * zoom)),
@@ -2776,6 +2797,9 @@ impl Render for Workspace {
                     this.report(false, "Link cancelled", cx);
                 } else if this.panel != Panel::Closed {
                     this.set_panel(Panel::Closed, window, cx);
+                } else if !this.selected.is_empty() {
+                    this.selected.clear();
+                    cx.notify();
                 } else if this.chat_open {
                     this.toggle_chat(window, cx);
                 } else if !crate::sway("move scratchpad") {
