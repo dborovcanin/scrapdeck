@@ -25,6 +25,12 @@ Set `PREFIX` to install elsewhere, or override `BINDIR` and `DATADIR` individual
 - Click a card to add and save an annotation. Drag cards to arrange them. Use **Timeline** to see captures and annotation revisions.
 - Use **Ctrl+N** for a text note, **Ctrl+V** for paste on the canvas, **Ctrl+Shift+V** to capture from an edit field, and **Ctrl+Enter** to save the active editor. Use **Esc** to close the detail pane, then hide the window.
 
+## Tray and menu bar
+
+While Scrapdeck is running, its tray icon offers **Open Scrapdeck** and **Quit Scrapdeck**. On macOS the icon appears in the menu bar, and on Windows it appears in the notification area. On Linux it uses the session D-Bus and needs a StatusNotifierItem tray host, such as Waybar with its `tray` module enabled.
+
+Use **Esc** to hide the window and open it again from the tray. Closing the window exits a standalone launch. With the optional Linux desktop service, the tray remains available with the window closed.
+
 ## Sway shortcut
 
 After installing, this Sway binding opens Scrapdeck or summons its existing window.

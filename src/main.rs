@@ -1,5 +1,7 @@
 mod store;
 mod theme;
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+mod tray;
 mod ui;
 
 use anyhow::{Context, Result};
@@ -96,6 +98,7 @@ fn run() -> Result<()> {
         }
         #[cfg(unix)]
         if let Some(signals) = signals {
+            let store = store.clone();
             cx.spawn(async move |cx| {
                 while signals.recv().await.is_ok() {
                     let result = cx.update(|cx| activate_workspace(&store, cx));
@@ -106,6 +109,25 @@ fn run() -> Result<()> {
             })
             .detach();
         }
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        if cx.primary_display().is_some() {
+            match tray::start(cx) {
+                Ok(actions) => cx
+                    .spawn(async move |cx| {
+                        while let Ok(action) = actions.recv().await {
+                            let result = cx.update(|cx| match action {
+                                tray::Action::Open => activate_workspace(&store, cx),
+                                tray::Action::Quit => quit_from_tray(&store, cx),
+                            });
+                            if let Err(error) = result {
+                                eprintln!("Scrapdeck: tray action failed: {error:#}");
+                            }
+                        }
+                    })
+                    .detach(),
+                Err(error) => eprintln!("Scrapdeck: tray icon unavailable: {error:#}"),
+            }
+        }
     });
     match startup_error.take() {
         Some(error) => Err(error),
@@ -113,7 +135,7 @@ fn run() -> Result<()> {
     }
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, target_os = "windows"))]
 fn activate_workspace(store: &store::Store, cx: &mut App) -> Result<()> {
     let Some(window) = cx.windows().first().copied() else {
         return open_workspace(store, cx);
@@ -126,6 +148,27 @@ fn activate_workspace(store: &store::Store, cx: &mut App) -> Result<()> {
             window.activate_window();
         }
     })
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+fn quit_from_tray(store: &store::Store, cx: &mut App) -> Result<()> {
+    if let Some(window) = cx
+        .windows()
+        .first()
+        .and_then(|window| window.downcast::<gpui_component::Root>())
+    {
+        let can_close = window.update(cx, |root, _, cx| {
+            let workspace = root.view().clone().downcast::<ui::Workspace>().ok();
+            workspace.is_none_or(|workspace| {
+                workspace.update(cx, |workspace, cx| workspace.can_close(cx))
+            })
+        })?;
+        if !can_close {
+            return activate_workspace(store, cx);
+        }
+    }
+    cx.quit();
+    Ok(())
 }
 
 fn open_workspace(store: &store::Store, cx: &mut App) -> Result<()> {
