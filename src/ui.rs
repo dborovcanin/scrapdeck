@@ -1959,22 +1959,13 @@ fn card_face(card: &Card, preview: Option<PathBuf>, selected: bool, zoom: f32, c
                         .to_string(),
                 ),
         )
-        .when_some(preview, |tile, path| {
-            tile.child(
-                img(path)
-                    .w_full()
-                    .h(px(77. * zoom))
-                    .rounded_sm()
-                    .object_fit(ObjectFit::Contain),
-            )
-        })
-        .child(
-            div()
-                .text_size(px(14. * zoom))
-                .line_height(px(20. * zoom))
-                .overflow_hidden()
-                .child(excerpt(card.content.label(), 160)),
-        )
+        .child(card_preview(
+            &card.content,
+            preview,
+            !card.annotations.is_empty(),
+            zoom,
+            cx,
+        ))
         .when_some(card.annotations.last(), |tile, annotation| {
             tile.child(
                 div()
@@ -1985,6 +1976,88 @@ fn card_face(card: &Card, preview: Option<PathBuf>, selected: bool, zoom: f32, c
                     .child(excerpt(&annotation.body, 75)),
             )
         })
+}
+
+fn card_preview(
+    content: &Content,
+    preview: Option<PathBuf>,
+    has_annotation: bool,
+    zoom: f32,
+    cx: &App,
+) -> Div {
+    let colors = cx.theme().colors;
+    let body = div()
+        .min_h_0()
+        .overflow_hidden()
+        .text_size(px(14. * zoom))
+        .line_height(px(20. * zoom));
+    match content {
+        Content::Text { text } => body.child(excerpt(text, 240)),
+        Content::Link { url } => {
+            let (host, path) = link_preview(url);
+            body.child(
+                div()
+                    .font_weight(FontWeight::MEDIUM)
+                    .truncate()
+                    .child(excerpt(host, 60)),
+            )
+            .when(!path.is_empty(), |body| {
+                body.child(
+                    div()
+                        .text_size(px(12. * zoom))
+                        .text_color(colors.muted_foreground)
+                        .overflow_hidden()
+                        .child(excerpt(path, 100)),
+                )
+            })
+        }
+        Content::File {
+            name, mime, bytes, ..
+        } => {
+            if let Some(path) = preview {
+                let height = if has_annotation { 66. } else { 91. };
+                body.child(
+                    img(path)
+                        .w_full()
+                        .h(px(height * zoom))
+                        .rounded_sm()
+                        .object_fit(ObjectFit::Contain),
+                )
+                .child(div().truncate().child(excerpt(name, 100)))
+            } else {
+                let kind = mime.split('/').next().unwrap_or("file");
+                let size = if *bytes >= 1024 * 1024 {
+                    format!("{:.1} MB", *bytes as f64 / (1024. * 1024.))
+                } else if *bytes >= 1024 {
+                    format!("{:.1} KB", *bytes as f64 / 1024.)
+                } else {
+                    format!("{bytes} B")
+                };
+                body.child(
+                    div()
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(excerpt(name, 100)),
+                )
+                .child(
+                    div()
+                        .text_size(px(12. * zoom))
+                        .text_color(colors.muted_foreground)
+                        .child(format!("{kind} · {size}")),
+                )
+            }
+        }
+    }
+}
+
+fn link_preview(url: &str) -> (&str, &str) {
+    let address = url.split_once("://").map_or(url, |(_, address)| address);
+    let index = address.find(['/', '?', '#']).unwrap_or(address.len());
+    let host = address[..index].rsplit('@').next().unwrap_or_default();
+    let path = address[index..]
+        .split(['?', '#'])
+        .next()
+        .unwrap_or_default();
+    (host, path.strip_prefix('/').unwrap_or(path))
 }
 
 fn button(
