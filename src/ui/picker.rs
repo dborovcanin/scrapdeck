@@ -43,6 +43,7 @@ pub struct Picker {
     generation: u64,
     preview: Option<(i64, Preview)>,
     preview_generation: u64,
+    changing: bool,
     message: Option<String>,
     /// Confirms an entry added to a canvas while the picker stays open.
     notice: Option<String>,
@@ -84,9 +85,10 @@ pub fn toggle(save: SaveEntry, cx: &mut App) -> anyhow::Result<()> {
     let output = Bounds::default();
     let build = move |window: &mut Window, cx: &mut App| cx.new(|cx| Picker::new(save, window, cx));
     // Compositors without layer shell, and X11, get a pop-up window instead.
-    if cx
-        .open_window(options(overlay, output), build.clone())
-        .is_err()
+    if cx.compositor_name() != "Wayland"
+        || cx
+            .open_window(options(overlay, output), build.clone())
+            .is_err()
     {
         cx.open_window(options(WindowKind::PopUp, panel), build)?;
     }
@@ -138,6 +140,7 @@ impl Picker {
             generation: 0,
             preview: None,
             preview_generation: 0,
+            changing: false,
             message: None,
             notice: None,
             scroll: ScrollHandle::new(),
@@ -223,6 +226,12 @@ impl Picker {
         let timer = cx.background_executor().timer(Duration::from_millis(60));
         cx.spawn_in(window, async move |this, cx| {
             timer.await;
+            if !this
+                .update(cx, |this, _| this.preview_generation == generation)
+                .unwrap_or(false)
+            {
+                return;
+            }
             let fetch = cx.background_spawn(async move {
                 match exchange(Command::Get { id }, &[]).ok()? {
                     (Reply::Text { text }, _) => {
@@ -260,30 +269,46 @@ impl Picker {
     }
 
     fn copy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(id) = self.entries.get(self.selected).map(|entry| entry.id) else {
-            return;
-        };
-        match exchange(Command::Restore { id }, &[]) {
-            Ok(_) => window.remove_window(),
-            Err(error) => {
-                self.message = Some(error.to_string());
-                cx.notify();
-            }
-        }
+        self.change_entry(true, window, cx);
     }
 
     fn delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.change_entry(false, window, cx);
+    }
+
+    fn change_entry(&mut self, copy: bool, window: &mut Window, cx: &mut Context<Self>) {
         let Some(id) = self.entries.get(self.selected).map(|entry| entry.id) else {
             return;
         };
-        if let Err(error) = exchange(Command::Delete { id }, &[]) {
-            self.message = Some(error.to_string());
-        } else {
-            self.entries.remove(self.selected);
-            self.selected = self.selected.min(self.entries.len().saturating_sub(1));
-            self.preview = None;
-            self.load_preview(window, cx);
+        if self.changing {
+            return;
         }
+        self.changing = true;
+        self.message = None;
+        let command = if copy {
+            Command::Restore { id }
+        } else {
+            Command::Delete { id }
+        };
+        let task = cx.background_spawn(async move { request(command) });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.changing = false;
+                match result {
+                    Ok(_) if copy => window.remove_window(),
+                    Ok(_) => {
+                        this.entries.retain(|entry| entry.id != id);
+                        this.selected = this.selected.min(this.entries.len().saturating_sub(1));
+                        this.preview = None;
+                        this.load(None, window, cx);
+                    }
+                    Err(error) => this.message = Some(error.to_string()),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
     }
 
