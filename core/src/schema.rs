@@ -2,7 +2,7 @@ use anyhow::{Result, bail};
 use rusqlite::{Connection, TransactionBehavior};
 
 /// Each entry upgrades the library by one `user_version`.
-const MIGRATIONS: [&str; 8] = [
+const MIGRATIONS: [&str; 9] = [
     "CREATE TABLE spaces (id TEXT PRIMARY KEY, name TEXT NOT NULL);
     CREATE TABLE cards (
         id TEXT PRIMARY KEY,
@@ -122,6 +122,12 @@ const MIGRATIONS: [&str; 8] = [
                 AND restoration.kind = 'restored' AND restoration.seq > events.seq
         );
     DROP INDEX migration_event_kinds;",
+    // One pending reminder per block, due at a UTC time stamped like every other time.
+    "CREATE TABLE reminders (
+        card TEXT PRIMARY KEY REFERENCES cards(id) ON DELETE CASCADE,
+        due_at TEXT NOT NULL
+    );
+    CREATE INDEX reminders_by_due ON reminders(due_at);",
 ];
 
 pub const VERSION: usize = MIGRATIONS.len();

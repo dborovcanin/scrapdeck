@@ -38,6 +38,14 @@ pub struct BlockLink {
     pub label: String,
 }
 
+/// A reminder that fell due, with what the notification needs to show and open.
+pub struct DueReminder {
+    pub card: Uuid,
+    pub space: Uuid,
+    pub due: Timestamp,
+    pub label: String,
+}
+
 pub struct CanvasPage {
     pub name: String,
     pub total_blocks: usize,
@@ -480,6 +488,81 @@ impl Store {
         Ok(())
     }
 
+    /// Sets or moves the block's one pending reminder.
+    pub fn set_reminder(&self, space: Uuid, card: Uuid, due: Timestamp) -> Result<()> {
+        let changed = self.db.lock().unwrap().execute(
+            "INSERT INTO reminders (card, due_at)
+             SELECT id, ?3 FROM cards WHERE id = ?1 AND space = ?2 AND deleted_seq IS NULL
+             ON CONFLICT(card) DO UPDATE SET due_at = excluded.due_at",
+            params![card.to_string(), space.to_string(), stamp(due)],
+        )?;
+        anyhow::ensure!(changed == 1, "This capture is no longer on the canvas.");
+        Ok(())
+    }
+
+    pub fn cancel_reminder(&self, card: Uuid) -> Result<()> {
+        self.db
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM reminders WHERE card = ?1", [card.to_string()])?;
+        Ok(())
+    }
+
+    /// Pending reminders of blocks on any canvas.
+    pub fn reminders(&self) -> Result<HashMap<Uuid, Timestamp>> {
+        let db = self.reader.lock().unwrap();
+        let mut statement = db.prepare_cached(
+            "SELECT reminders.card, reminders.due_at FROM reminders
+             JOIN cards ON cards.id = reminders.card AND cards.deleted_seq IS NULL",
+        )?;
+        let mut rows = statement.query([])?;
+        let mut result = HashMap::new();
+        while let Some(row) = rows.next()? {
+            let due: String = row.get(1)?;
+            result.insert(
+                Uuid::parse_str(row.get_ref(0)?.as_str()?)?,
+                DateTime::parse_from_rfc3339(&due)?.with_timezone(&Utc),
+            );
+        }
+        Ok(result)
+    }
+
+    /// Reminders due by `now`, oldest first, and when the next one after them falls due.
+    pub fn due_reminders(&self, now: Timestamp) -> Result<(Vec<DueReminder>, Option<Timestamp>)> {
+        let db = self.reader.lock().unwrap();
+        let mut statement = db.prepare_cached(
+            "SELECT reminders.card, cards.space, reminders.due_at, cards.content FROM reminders
+             JOIN cards ON cards.id = reminders.card AND cards.deleted_seq IS NULL
+             ORDER BY reminders.due_at",
+        )?;
+        let mut rows = statement.query([])?;
+        let mut due = Vec::new();
+        while let Some(row) = rows.next()? {
+            let at: String = row.get(2)?;
+            let at = DateTime::parse_from_rfc3339(&at)?.with_timezone(&Utc);
+            if at > now {
+                return Ok((due, Some(at)));
+            }
+            let content: Content = serde_json::from_str(row.get_ref(3)?.as_str()?)?;
+            due.push(DueReminder {
+                card: Uuid::parse_str(row.get_ref(0)?.as_str()?)?,
+                space: Uuid::parse_str(row.get_ref(1)?.as_str()?)?,
+                due: at,
+                label: crate::search::title(content.label()),
+            });
+        }
+        Ok((due, None))
+    }
+
+    /// Clears a delivered reminder, unless it was moved to another time meanwhile.
+    pub fn complete_reminder(&self, card: Uuid, due: Timestamp) -> Result<()> {
+        self.db.lock().unwrap().execute(
+            "DELETE FROM reminders WHERE card = ?1 AND due_at = ?2",
+            params![card.to_string(), stamp(due)],
+        )?;
+        Ok(())
+    }
+
     pub fn set_zoom(&self, space: Uuid, zoom: f32) -> Result<()> {
         anyhow::ensure!(
             (MIN_ZOOM..=MAX_ZOOM).contains(&zoom),
@@ -782,6 +865,8 @@ impl Store {
             params![tx.last_insert_rowid(), card.to_string(), space.to_string()],
         )?;
         anyhow::ensure!(changed == 1, "This capture is no longer on the canvas.");
+        // Deleting a block cancels its reminder; restoring it does not bring the reminder back.
+        tx.execute("DELETE FROM reminders WHERE card = ?1", [card.to_string()])?;
         Ok(())
     }
 
@@ -1065,6 +1150,34 @@ fn event(
 #[cfg(test)]
 mod tests {
     #[test]
+    fn reminders_fall_due_once_and_end_with_their_block() -> Result<()> {
+        let library = tempfile::tempdir()?;
+        let store = Store::open(library.path().into())?;
+        let canvas = store.create("Inbox".into())?.id;
+        let soon = store.add_text(canvas, "Call back\nabout the quote".into(), None)?;
+        let later = store.add_text(canvas, "later".into(), None)?;
+        let now = Utc::now();
+        store.set_reminder(canvas, soon.id, now - chrono::Duration::minutes(5))?;
+        store.set_reminder(canvas, later.id, now + chrono::Duration::hours(1))?;
+        assert_eq!(store.reminders()?.len(), 2);
+        let (due, next) = store.due_reminders(now)?;
+        assert_eq!(due.len(), 1);
+        assert_eq!((due[0].card, due[0].space), (soon.id, canvas));
+        assert_eq!(due[0].label, "Call back");
+        assert!(next.is_some_and(|next| next > now));
+        // Moving a reminder before it is cleared keeps the new time.
+        let first = due[0].due;
+        store.set_reminder(canvas, soon.id, now + chrono::Duration::days(1))?;
+        store.complete_reminder(soon.id, first)?;
+        assert_eq!(store.reminders()?.len(), 2);
+        store.cancel_reminder(soon.id)?;
+        store.delete_card(canvas, later.id)?;
+        assert!(store.reminders()?.is_empty());
+        assert!(store.set_reminder(canvas, later.id, now).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn saved_answers_link_only_to_live_cited_blocks() -> Result<()> {
         let library = tempfile::tempdir()?;
         let store = Store::open(library.path().into())?;
@@ -1337,7 +1450,8 @@ mod tests {
         {
             let db = store.db.lock().unwrap();
             db.execute_batch(
-                "DROP TABLE favorites;
+                "DROP TABLE reminders;
+                DROP TABLE favorites;
                 ALTER TABLE events DROP COLUMN kind;
                 DROP TRIGGER cards_indexed;
                 DROP TRIGGER cards_reindexed;
