@@ -1019,6 +1019,9 @@ impl Workspace {
 
     /// Links two blocks right away, then offers the label editor. Esc keeps the link unlabelled.
     fn connect(&mut self, source: Uuid, target: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        if self.changing_deletion {
+            return;
+        }
         let space = self.space().id;
         let exists = self.spaces[self.active]
             .links
@@ -1088,6 +1091,9 @@ impl Workspace {
     /// Saves the label being typed. `refocus` returns the keyboard to the canvas; when the field
     /// lost focus to something else, that keeps it.
     fn save_link(&mut self, refocus: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.changing_deletion {
+            return;
+        }
         let Some((source, target)) = self.link_edit.take() else {
             return;
         };
@@ -1135,6 +1141,9 @@ impl Workspace {
 
     /// Removes a link from the open canvas, as one undo step.
     fn unlink(&mut self, source: Uuid, target: Uuid) {
+        if self.changing_deletion {
+            return;
+        }
         let space = self.space().id;
         self.writer
             .write(move |store| store.remove_link(space, source, target));
@@ -1149,117 +1158,12 @@ impl Workspace {
         self.selected_links.retain(|link| *link != (source, target));
     }
 
-    /// Deletes or restores blocks. `record` adds the change to undo history; undo and redo
-    /// themselves pass false.
-    fn change_deletion(
-        &mut self,
-        action: Deletion,
-        record: bool,
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) {
-        if self.changing_deletion || self.saving_annotation || self.deleting_space {
-            return;
-        }
-        let space_id = self.space().id;
-        let store = self.store.clone();
-        self.changing_deletion = true;
-        self.reload_revision += 1;
-        let restoring = matches!(action, Deletion::Restore(_));
-        let task = cx.background_spawn(async move {
-            let mut changed = Vec::new();
-            let mut restored = Vec::new();
-            let mut last_deleted = None;
-            let mut error = None;
-            match action {
-                Deletion::Delete(ids) => {
-                    for id in ids {
-                        match store.delete_card(space_id, id) {
-                            Ok(()) => {
-                                changed.push(id);
-                                last_deleted = Some(id);
-                            }
-                            Err(failure) => error = Some(failure),
-                        }
-                    }
-                }
-                Deletion::Restore(ids) => {
-                    for id in ids {
-                        match store.restore_card(space_id, id) {
-                            Ok((card, next)) => {
-                                changed.push(id);
-                                restored.push(card);
-                                last_deleted = next;
-                            }
-                            Err(failure) => error = Some(failure),
-                        }
-                    }
-                }
-            }
-            (changed, restored, last_deleted, error)
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            let (changed, restored, last_deleted, error) = task.await;
-            let _ = this.update_in(cx, |this, window, cx| {
-                this.changing_deletion = false;
-                if let Some(error) = error.filter(|_| changed.is_empty()) {
-                    this.report(true, format!("{error:#}"), cx);
-                    return;
-                }
-                let active = this.space().id == space_id;
-                let Some(space) = this.spaces.iter_mut().find(|space| space.id == space_id) else {
-                    cx.notify();
-                    return;
-                };
-                space.last_deleted = last_deleted;
-                let count = changed.len();
-                let message = if restoring {
-                    space.cards.extend(restored);
-                    if count == 1 {
-                        "Block restored".to_owned()
-                    } else {
-                        format!("{count} blocks restored")
-                    }
-                } else {
-                    space.cards.retain(|card| !changed.contains(&card.id));
-                    this.selected.retain(|id| !changed.contains(id));
-                    if active && this.link_source.is_some_and(|id| changed.contains(&id)) {
-                        this.link_source = None;
-                    }
-                    if active && matches!(this.panel, Panel::Card(id) if changed.contains(&id)) {
-                        this.set_panel(Panel::Closed, window, cx);
-                    }
-                    if active
-                        && this.link_edit.is_some_and(|(source, target)| {
-                            changed.contains(&source) || changed.contains(&target)
-                        })
-                    {
-                        this.link_edit = None;
-                    }
-                    if count == 1 {
-                        "Block deleted".to_owned()
-                    } else {
-                        format!("{count} blocks deleted")
-                    }
-                };
-                if record {
-                    this.undo.record(
-                        space_id,
-                        if restoring {
-                            undo::Change::Add(changed)
-                        } else {
-                            undo::Change::Delete(changed)
-                        },
-                    );
-                }
-                if active && this.timeline.is_some() {
-                    this.load_timeline(window, cx);
-                }
-                this.report(false, message, cx);
-            });
-        })
-        .detach();
-        cx.notify();
+    fn change_deletion(&mut self, action: Deletion, window: &Window, cx: &mut Context<Self>) {
+        let change = match action {
+            Deletion::Delete(ids) => undo::Change::Delete(ids),
+            Deletion::Restore(ids) => undo::Change::Add(ids),
+        };
+        self.run_canvas_change(change, None, window, cx);
     }
 
     fn paste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1409,8 +1313,8 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.deleting_space {
-            self.report(true, "Wait for the space deletion to finish.", cx);
+        if self.deleting_space || self.changing_deletion {
+            self.report(true, "Wait for the canvas change to finish.", cx);
             return false;
         }
         if entries.is_empty()
@@ -1566,7 +1470,7 @@ impl Workspace {
             self.viewport.get(),
             card_size(self.space().zoom),
         ));
-        self.move_group(moving, position, cx);
+        self.move_group(moving, position, window, cx);
     }
 
     fn open(&mut self, id: Uuid, cx: &mut Context<Self>) {
@@ -2329,12 +2233,7 @@ impl Workspace {
                         .on_click(move |_, window, cx| {
                             let _ = delete.update(cx, |this, cx| {
                                 if this.space().id == space {
-                                    this.change_deletion(
-                                        Deletion::Delete(vec![id]),
-                                        true,
-                                        window,
-                                        cx,
-                                    );
+                                    this.change_deletion(Deletion::Delete(vec![id]), window, cx);
                                 }
                             });
                         }),
@@ -2617,7 +2516,6 @@ impl Workspace {
                                         move |this, _, window, cx| {
                                             this.change_deletion(
                                                 Deletion::Delete(vec![id]),
-                                                true,
                                                 window,
                                                 cx,
                                             );
@@ -3204,7 +3102,6 @@ impl Render for Workspace {
                                             cx.listener(move |this, _, window, cx| {
                                                 this.change_deletion(
                                                     Deletion::Restore(vec![id]),
-                                                    true,
                                                     window,
                                                     cx,
                                                 );

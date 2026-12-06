@@ -1,10 +1,10 @@
 //! Undo and redo for canvas changes: moved, added, and deleted blocks, and links. Each canvas
 //! keeps its own history for the session. Text fields keep their own undo.
 
-use super::{Deletion, Workspace};
+use super::{Panel, Workspace};
 use gpui::{Context, Window};
-use scrapdeck_core::store::BlockLink;
-use std::collections::HashMap;
+use scrapdeck_core::store::{BlockLink, Card, Store};
+use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 /// Steps kept per canvas.
@@ -20,8 +20,18 @@ pub(super) enum Change {
     /// Blocks put on the canvas; doing it again restores them.
     Add(Vec<Uuid>),
     Delete(Vec<Uuid>),
+    Selection {
+        cards: Vec<Uuid>,
+        links: Vec<BlockLink>,
+        restore: bool,
+    },
     /// A link before and after the change, `None` where it did not exist.
     Link(Option<BlockLink>, Option<BlockLink>),
+}
+
+enum Committed {
+    Geometry,
+    Presence(Vec<Card>, Option<Uuid>),
 }
 
 impl Change {
@@ -35,8 +45,46 @@ impl Change {
             ),
             Self::Add(ids) => Self::Delete(ids),
             Self::Delete(ids) => Self::Add(ids),
+            Self::Selection {
+                cards,
+                links,
+                restore,
+            } => Self::Selection {
+                cards,
+                links,
+                restore: !restore,
+            },
             Self::Link(before, after) => Self::Link(after, before),
         }
+    }
+
+    fn commit(&self, store: &Store, space: Uuid) -> anyhow::Result<Committed> {
+        let presence = |cards, links, restore| {
+            let (restored, latest) = store.change_presence(space, cards, links, restore)?;
+            Ok(Committed::Presence(restored, latest))
+        };
+        match self {
+            Self::Move(moves) => {
+                let positions = moves
+                    .iter()
+                    .map(|&(id, _, (x, y))| (id, x, y))
+                    .collect::<Vec<_>>();
+                store.move_cards(space, &positions)?;
+            }
+            Self::Add(cards) => return presence(cards, &[], true),
+            Self::Delete(cards) => return presence(cards, &[], false),
+            Self::Selection {
+                cards,
+                links,
+                restore,
+            } => return presence(cards, links, *restore),
+            Self::Link(_, Some(link)) => store.save_link(space, link)?,
+            Self::Link(Some(link), None) => {
+                return presence(&[], std::slice::from_ref(link), false);
+            }
+            Self::Link(None, None) => {}
+        }
+        Ok(Committed::Geometry)
     }
 }
 
@@ -59,18 +107,27 @@ impl UndoHistory {
         steps.redo.clear();
     }
 
-    /// Takes the next step to undo or redo and moves it to the other list. Returns the change to
-    /// apply.
-    fn step(&mut self, space: Uuid, redo: bool) -> Option<Change> {
-        let steps = self.0.get_mut(&space)?;
+    fn next(&self, space: Uuid, redo: bool) -> Option<Change> {
+        let steps = self.0.get(&space)?;
+        if redo {
+            steps.redo.last().cloned()
+        } else {
+            steps.undo.last().cloned().map(Change::inverse)
+        }
+    }
+
+    fn complete(&mut self, space: Uuid, redo: bool) {
+        let Some(steps) = self.0.get_mut(&space) else {
+            return;
+        };
         let (from, to) = if redo {
             (&mut steps.redo, &mut steps.undo)
         } else {
             (&mut steps.undo, &mut steps.redo)
         };
-        let change = from.pop()?;
-        to.push(change.clone());
-        Some(if redo { change } else { change.inverse() })
+        if let Some(change) = from.pop() {
+            to.push(change);
+        }
     }
 }
 
@@ -81,12 +138,12 @@ impl Workspace {
     }
 
     pub(super) fn undo_step(&mut self, redo: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.changing_deletion || self.timeline.is_some() {
+        if self.timeline.is_some() || !self.can_change_canvas() {
             return;
         }
         let space = self.space().id;
-        match self.undo.step(space, redo) {
-            Some(change) => self.apply_change(change, window, cx),
+        match self.undo.next(space, redo) {
+            Some(change) => self.run_canvas_change(change, Some(redo), window, cx),
             None => self.report(
                 false,
                 if redo {
@@ -99,51 +156,154 @@ impl Workspace {
         }
     }
 
-    fn apply_change(&mut self, change: Change, window: &mut Window, cx: &mut Context<Self>) {
-        let space = self.space().id;
-        match change {
+    pub(super) fn can_change_canvas(&self) -> bool {
+        !self.changing_deletion
+            && !self.saving_annotation
+            && !self.deleting_space
+            && !self.clipboard_saving
+            && self.pending.is_empty()
+    }
+
+    pub(super) fn run_canvas_change(
+        &mut self,
+        change: Change,
+        replay: Option<bool>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_change_canvas() {
+            self.report(false, "Wait for the current canvas change to finish.", cx);
+            return;
+        }
+        let canvas = self.space().id;
+        self.changing_deletion = true;
+        self.reload_revision += 1;
+        let operation = change.clone();
+        let reply = self
+            .writer
+            .submit(move |store| operation.commit(store, canvas));
+        cx.spawn_in(window, async move |this, cx| {
+            let result = reply.recv().await.unwrap_or_else(|error| Err(error.into()));
+            let _ = this.update_in(cx, |this, window, cx| {
+                this.changing_deletion = false;
+                match result {
+                    Ok(committed) => {
+                        this.show_committed(canvas, &change, committed, window, cx);
+                        if let Some(redo) = replay {
+                            this.undo.complete(canvas, redo);
+                        } else {
+                            this.undo.record(canvas, change);
+                        }
+                    }
+                    Err(error) => this.report(true, format!("{error:#}"), cx),
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn show_committed(
+        &mut self,
+        canvas: Uuid,
+        change: &Change,
+        committed: Committed,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let active = self.space().id == canvas;
+        let Some(space) = self.spaces.iter_mut().find(|space| space.id == canvas) else {
+            return;
+        };
+        if let Committed::Presence(restored, latest) = committed {
+            space.cards.extend(restored);
+            space.last_deleted = latest;
+        }
+        let (removed_cards, removed_links): (&[Uuid], &[BlockLink]) = match change {
+            Change::Delete(cards) => (cards, &[]),
+            Change::Selection {
+                cards,
+                links,
+                restore: false,
+            } => (cards, links),
+            Change::Link(Some(link), None) => (&[], std::slice::from_ref(link)),
+            _ => (&[], &[]),
+        };
+        if !removed_cards.is_empty() {
+            let ids: HashSet<_> = removed_cards.iter().copied().collect();
+            space.cards.retain(|card| !ids.contains(&card.id));
+            if active {
+                self.selected.retain(|id| !ids.contains(id));
+                if self.link_source.is_some_and(|id| ids.contains(&id)) {
+                    self.link_source = None;
+                }
+                if self
+                    .link_edit
+                    .is_some_and(|(a, b)| ids.contains(&a) || ids.contains(&b))
+                {
+                    self.link_edit = None;
+                }
+            }
+        }
+        if !removed_links.is_empty() {
+            let ids: HashSet<_> = removed_links
+                .iter()
+                .map(|link| (link.source, link.target))
+                .collect();
+            space
+                .links
+                .retain(|link| !ids.contains(&(link.source, link.target)));
+            if active {
+                self.selected_links.retain(|id| !ids.contains(id));
+                if self.link_edit.is_some_and(|id| ids.contains(&id)) {
+                    self.link_edit = None;
+                }
+            }
+        }
+        let message = match change {
             Change::Move(moves) => {
-                for (id, _, (x, y)) in moves {
-                    self.writer
-                        .write(move |store| store.move_card(space, id, x, y));
-                    if let Some(card) = self.spaces[self.active]
-                        .cards
-                        .iter_mut()
-                        .find(|card| card.id == id)
-                    {
+                let positions: HashMap<_, _> = moves.iter().map(|&(id, _, to)| (id, to)).collect();
+                for card in &mut space.cards {
+                    if let Some(&(x, y)) = positions.get(&card.id) {
                         card.x = x;
                         card.y = y;
                     }
                 }
-                self.report(false, "Block moved", cx);
+                "Block positions saved"
             }
-            Change::Add(ids) => self.change_deletion(Deletion::Restore(ids), false, window, cx),
-            Change::Delete(ids) => self.change_deletion(Deletion::Delete(ids), false, window, cx),
-            Change::Link(before, after) => {
-                let links = &mut self.spaces[self.active].links;
-                if let Some(old) = &before {
-                    links.retain(|link| link.source != old.source || link.target != old.target);
+            Change::Link(_, after) => {
+                if let Some(link) = after {
+                    space
+                        .links
+                        .retain(|old| (old.source, old.target) != (link.source, link.target));
+                    space.links.push(link.clone());
                 }
-                match after {
-                    Some(link) => {
-                        links.retain(|old| old.source != link.source || old.target != link.target);
-                        links.push(link.clone());
-                        self.writer
-                            .write(move |store| store.save_link(space, &link));
-                    }
-                    None => {
-                        if let Some(old) = before {
-                            self.writer.write(move |store| {
-                                store.remove_link(space, old.source, old.target)
-                            });
-                        }
-                    }
+                if active {
+                    self.link_edit = None;
                 }
-                self.link_edit = None;
-                self.report(false, "Link changed", cx);
+                "Link changed"
+            }
+            Change::Selection {
+                links,
+                restore: true,
+                ..
+            } => {
+                space.links.extend(links.iter().cloned());
+                "Selection restored"
+            }
+            Change::Selection { .. } => "Selection deleted",
+            Change::Add(_) => "Blocks restored",
+            Change::Delete(_) => "Blocks deleted",
+        };
+        if active {
+            if matches!(self.panel, Panel::Card(id) if removed_cards.contains(&id)) {
+                self.set_panel(Panel::Closed, window, cx);
+            }
+            if self.timeline.is_some() {
+                self.load_timeline(window, cx);
             }
         }
-        cx.notify();
+        self.report(false, message, cx);
     }
 }
 
@@ -190,29 +350,25 @@ mod tests {
                             let moved = (card.id, before, (card.x, card.y));
                             view.record(super::Change::Move(vec![moved]));
                             view.undo_step(false, window, cx);
-                            anyhow::ensure!(
-                                (view.spaces[0].cards[0].x, view.spaces[0].cards[0].y) == before
-                            );
-                            view.undo_step(false, window, cx);
-                            anyhow::ensure!(view.space().links.is_empty());
-                            view.undo_step(true, window, cx);
-                            anyhow::ensure!(view.space().links.len() == 1);
                             anyhow::Ok(())
                         })??;
-                        // Link writes are queued; let them land before deleting a linked block.
-                        for _ in 0..100 {
-                            if store.load()?[0].links.len() == 1 {
-                                break;
-                            }
-                            settle(cx).await;
-                        }
+                        settle(cx).await;
                         window.update(cx, |view, window, cx| {
-                            view.change_deletion(
-                                Deletion::Delete(vec![first.id]),
-                                true,
-                                window,
-                                cx,
-                            );
+                            let card = &view.space().cards[0];
+                            anyhow::ensure!((card.x, card.y) == (first.x, first.y));
+                            view.undo_step(false, window, cx);
+                            anyhow::Ok(())
+                        })??;
+                        settle(cx).await;
+                        window.update(cx, |view, window, cx| {
+                            anyhow::ensure!(view.space().links.is_empty());
+                            view.undo_step(true, window, cx);
+                            anyhow::Ok(())
+                        })??;
+                        settle(cx).await;
+                        anyhow::ensure!(store.load()?[0].links.len() == 1);
+                        window.update(cx, |view, window, cx| {
+                            view.change_deletion(Deletion::Delete(vec![first.id]), window, cx);
                         })?;
                         settle(cx).await;
                         window.update(cx, |view, window, cx| {
@@ -227,6 +383,23 @@ mod tests {
                         })??;
                         anyhow::ensure!(store.load()?[0].cards.len() == 2);
                         anyhow::ensure!(store.load()?[0].links.len() == 1);
+                        let missing = uuid::Uuid::new_v4();
+                        window.update(cx, |view, window, cx| {
+                            view.record(super::Change::Add(vec![missing]));
+                            view.saving_annotation = true;
+                            view.undo_step(false, window, cx);
+                            view.saving_annotation = false;
+                            anyhow::ensure!(matches!(view.undo.next(space.id, false), Some(super::Change::Delete(ids)) if ids == [missing]));
+                            view.undo_step(false, window, cx);
+                            anyhow::Ok(())
+                        })??;
+                        settle(cx).await;
+                        window.update(cx, |view, _, _| {
+                            anyhow::ensure!(!view.changing_deletion);
+                            anyhow::ensure!(matches!(view.undo.next(space.id, false), Some(super::Change::Delete(ids)) if ids == [missing]));
+                            anyhow::ensure!(view.undo.next(space.id, true).is_none());
+                            anyhow::Ok(())
+                        })??;
                         anyhow::Ok(())
                     }
                     .await;

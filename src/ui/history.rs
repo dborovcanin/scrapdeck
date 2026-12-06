@@ -532,7 +532,8 @@ impl Workspace {
 
     fn add_marked_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let ids = self.chosen_history();
-        if ids.is_empty() || self.clipboard_saving || self.deleting_space {
+        if ids.is_empty() || self.clipboard_saving || self.deleting_space || self.changing_deletion
+        {
             return;
         }
         let canvas = self.space().id;

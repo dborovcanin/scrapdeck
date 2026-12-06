@@ -59,6 +59,18 @@ impl Writer {
         }
     }
 
+    pub(super) fn submit<T: Send + 'static>(
+        &self,
+        job: impl FnOnce(&Store) -> Result<T> + Send + 'static,
+    ) -> async_channel::Receiver<Result<T>> {
+        let (sender, result) = async_channel::bounded(1);
+        self.write(move |store| {
+            let _ = sender.try_send(job(store));
+            Ok(())
+        });
+        result
+    }
+
     pub(super) fn revision(&self) -> u64 {
         self.submitted.get()
     }

@@ -2,7 +2,7 @@
 //! empty canvas to select a box, and move, delete, or undo the selection as a group. Clicking a
 //! link's line selects the link the same way.
 
-use super::{Deletion, HEIGHT, MoveCard, Panel, WIDTH, Workspace, undo};
+use super::{HEIGHT, MoveCard, Panel, WIDTH, Workspace, undo};
 use gpui::prelude::*;
 use gpui::*;
 use gpui_component::ActiveTheme as _;
@@ -193,18 +193,25 @@ impl Workspace {
     }
 
     pub(super) fn delete_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let links = std::mem::take(&mut self.selected_links);
-        for &(source, target) in &links {
-            self.unlink(source, target);
-        }
-        match links.len() {
-            0 => {}
-            1 => self.report(false, "Link removed", cx),
-            count => self.report(false, format!("{count} links removed"), cx),
-        }
-        if !self.selected.is_empty() {
-            let ids = std::mem::take(&mut self.selected);
-            self.change_deletion(Deletion::Delete(ids), true, window, cx);
+        let chosen: std::collections::HashSet<_> = self.selected_links.iter().copied().collect();
+        let links: Vec<_> = self
+            .space()
+            .links
+            .iter()
+            .filter(|link| chosen.contains(&(link.source, link.target)))
+            .cloned()
+            .collect();
+        if !self.selected.is_empty() || !links.is_empty() {
+            self.run_canvas_change(
+                undo::Change::Selection {
+                    cards: self.selected.clone(),
+                    links,
+                    restore: false,
+                },
+                None,
+                window,
+                cx,
+            );
         }
     }
 
@@ -247,10 +254,10 @@ impl Workspace {
         &mut self,
         moving: &MoveCard,
         to: Point<Pixels>,
+        window: &Window,
         cx: &mut Context<Self>,
     ) {
         self.group_shift = None;
-        let space = moving.space;
         let Some(grabbed) = self.space().cards.iter().find(|card| card.id == moving.id) else {
             return;
         };
@@ -263,20 +270,21 @@ impl Workspace {
         } else {
             vec![moving.id]
         };
-        let mut moves = Vec::new();
-        for card in &mut self.spaces[self.active].cards {
-            if group.contains(&card.id) {
-                let before = (card.x, card.y);
-                card.x += shift.0;
-                card.y += shift.1;
-                let (id, x, y) = (card.id, card.x, card.y);
-                self.writer
-                    .write(move |store| store.move_card(space, id, x, y));
-                moves.push((id, before, (x, y)));
-            }
-        }
-        self.record(undo::Change::Move(moves));
-        cx.notify();
+        let group: std::collections::HashSet<_> = group.into_iter().collect();
+        let moves = self
+            .space()
+            .cards
+            .iter()
+            .filter(|card| group.contains(&card.id))
+            .map(|card| {
+                (
+                    card.id,
+                    (card.x, card.y),
+                    (card.x + shift.0, card.y + shift.1),
+                )
+            })
+            .collect();
+        self.run_canvas_change(undo::Change::Move(moves), None, window, cx);
     }
 }
 
@@ -333,23 +341,43 @@ mod tests {
                     let result = async {
                         window.update(cx, |view, window, cx| {
                             view.selected = vec![first.id, second.id];
-                            let position = |view: &Workspace, id| {
-                                let card = view.space().cards.iter().find(|card| card.id == id);
-                                card.map(|card| (card.x, card.y))
-                            };
-                            let (x, y) = position(view, first.id).unwrap_or_default();
-                            let (other_x, other_y) = position(view, second.id).unwrap_or_default();
                             let moving = MoveCard {
                                 id: first.id,
                                 space: space.id,
                                 offset: Cell::default(),
                             };
-                            view.move_group(&moving, point(px(x + 30.), px(y + 10.)), cx);
-                            anyhow::ensure!(
-                                position(view, second.id) == Some((other_x + 30., other_y + 10.))
+                            view.move_group(
+                                &moving,
+                                point(px(first.x + 30.), px(first.y + 10.)),
+                                window,
+                                cx,
                             );
+                        })?;
+                        cx.background_executor()
+                            .timer(Duration::from_millis(100))
+                            .await;
+                        window.update(cx, |view, window, cx| {
+                            let card = view
+                                .space()
+                                .cards
+                                .iter()
+                                .find(|card| card.id == second.id)
+                                .unwrap();
+                            anyhow::ensure!((card.x, card.y) == (second.x + 30., second.y + 10.));
                             view.undo_step(false, window, cx);
-                            anyhow::ensure!(position(view, second.id) == Some((other_x, other_y)));
+                            anyhow::Ok(())
+                        })??;
+                        cx.background_executor()
+                            .timer(Duration::from_millis(100))
+                            .await;
+                        window.update(cx, |view, window, cx| {
+                            let card = view
+                                .space()
+                                .cards
+                                .iter()
+                                .find(|card| card.id == second.id)
+                                .unwrap();
+                            anyhow::ensure!((card.x, card.y) == (second.x, second.y));
                             view.delete_selection(window, cx);
                             anyhow::Ok(())
                         })??;
@@ -412,36 +440,55 @@ mod tests {
                     })
                     .unwrap();
                 cx.spawn(async move |cx| {
-                    let result = window.update(cx, |view, window, cx| {
-                        let (a, b) = {
-                            let mut cache = view.link_routes.borrow_mut();
-                            let route = cache.get(view.space())[0]
-                                .as_ref()
-                                .ok_or_else(|| anyhow::anyhow!("link has no route"))?;
-                            (route.points[0], route.points[1])
-                        };
-                        let middle = point((a.x + b.x) / 2., (a.y + b.y) / 2.);
-                        let zoom = view.space().zoom;
-                        let position = view.viewport.get().origin
-                            + view.view_offset(view.space().id)
-                            + middle * zoom
-                            + point(px(2.), px(2.));
-                        let press = MouseDownEvent {
-                            button: MouseButton::Left,
-                            position,
-                            modifiers: Modifiers::default(),
-                            click_count: 1,
-                            first_mouse: false,
-                        };
-                        view.start_box(&press, cx);
-                        anyhow::ensure!(view.selected_links == [(first.id, second.id)]);
-                        view.delete_selection(window, cx);
-                        anyhow::ensure!(view.space().links.is_empty());
-                        view.undo_step(false, window, cx);
-                        anyhow::ensure!(view.space().links.len() == 1);
+                    let result = async {
+                        window.update(cx, |view, window, cx| {
+                            let (a, b) = {
+                                let mut cache = view.link_routes.borrow_mut();
+                                let route = cache.get(view.space())[0]
+                                    .as_ref()
+                                    .ok_or_else(|| anyhow::anyhow!("link has no route"))?;
+                                (route.points[0], route.points[1])
+                            };
+                            let middle = point((a.x + b.x) / 2., (a.y + b.y) / 2.);
+                            let zoom = view.space().zoom;
+                            let position = view.viewport.get().origin
+                                + view.view_offset(view.space().id)
+                                + middle * zoom
+                                + point(px(2.), px(2.));
+                            let press = MouseDownEvent {
+                                button: MouseButton::Left,
+                                position,
+                                modifiers: Modifiers::default(),
+                                click_count: 1,
+                                first_mouse: false,
+                            };
+                            view.start_box(&press, cx);
+                            anyhow::ensure!(view.selected_links == [(first.id, second.id)]);
+                            view.selected = vec![first.id];
+                            view.delete_selection(window, cx);
+                            anyhow::Ok(())
+                        })??;
+                        cx.background_executor()
+                            .timer(Duration::from_millis(100))
+                            .await;
+                        window.update(cx, |view, window, cx| {
+                            anyhow::ensure!(view.space().links.is_empty());
+                            anyhow::ensure!(view.space().cards.len() == 1);
+                            view.undo_step(false, window, cx);
+                            anyhow::Ok(())
+                        })??;
+                        cx.background_executor()
+                            .timer(Duration::from_millis(100))
+                            .await;
+                        window.update(cx, |view, _, _| {
+                            anyhow::ensure!(view.space().links.len() == 1);
+                            anyhow::ensure!(view.space().cards.len() == 2);
+                            anyhow::Ok(())
+                        })??;
                         anyhow::Ok(())
-                    });
-                    result_slot.replace(Some(result.and_then(|result| result)));
+                    }
+                    .await;
+                    result_slot.replace(Some(result));
                     cx.update(|cx| cx.quit());
                 })
                 .detach();

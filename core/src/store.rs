@@ -564,22 +564,74 @@ impl Store {
     }
 
     pub fn move_card(&self, space: Uuid, id: Uuid, x: f32, y: f32) -> Result<()> {
-        anyhow::ensure!(
-            x.is_finite() && y.is_finite(),
-            "Invalid canvas coordinates."
-        );
-        self.db.lock().unwrap().execute(
+        self.move_cards(space, &[(id, x, y)])
+    }
+
+    pub fn move_cards(&self, space: Uuid, positions: &[(Uuid, f32, f32)]) -> Result<()> {
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction()?;
+        let mut update = tx.prepare_cached(
             "UPDATE cards SET x = ?1, y = ?2 WHERE id = ?3 AND space = ?4 AND deleted_seq IS NULL",
-            params![x, y, id.to_string(), space.to_string()],
         )?;
+        let space = space.to_string();
+        for &(id, x, y) in positions {
+            anyhow::ensure!(
+                x.is_finite() && y.is_finite(),
+                "Invalid canvas coordinates."
+            );
+            let changed = update.execute(params![x, y, id.to_string(), &space])?;
+            anyhow::ensure!(changed == 1, "This capture is no longer on the canvas.");
+        }
+        drop(update);
+        tx.commit()?;
         Ok(())
     }
 
     pub fn delete_card(&self, space: Uuid, card: Uuid) -> Result<()> {
+        self.change_presence(space, &[card], &[], false)?;
+        Ok(())
+    }
+
+    pub fn restore_card(&self, space: Uuid, card: Uuid) -> Result<(Card, Option<Uuid>)> {
+        let (mut cards, next) = self.change_presence(space, &[card], &[], true)?;
+        Ok((cards.remove(0), next))
+    }
+
+    /// Changes a group of explicitly selected blocks and links as one operation.
+    pub fn change_presence(
+        &self,
+        space: Uuid,
+        cards: &[Uuid],
+        links: &[BlockLink],
+        restore: bool,
+    ) -> Result<(Vec<Card>, Option<Uuid>)> {
         let mut db = self.db.lock().unwrap();
-        let tx = db.transaction()?;
+        let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut restored = Vec::new();
+        if restore {
+            for &card in cards {
+                restored.push(Self::restore_block(&tx, space, card)?);
+            }
+            for link in links {
+                Self::put_link(&tx, space, link)?;
+            }
+        } else {
+            for link in links {
+                let removed = Self::delete_link(&tx, space, link.source, link.target)?;
+                anyhow::ensure!(removed == 1, "This link is no longer on the canvas.");
+            }
+            for &card in cards {
+                Self::delete_block(&tx, space, card)?;
+            }
+        }
+        let next = latest_deleted(&tx, &space.to_string())?;
+        tx.commit()?;
+        Ok((restored, next))
+    }
+
+    fn delete_block(tx: &Connection, space: Uuid, card: Uuid) -> Result<()> {
         event(
-            &tx,
+            tx,
             space,
             card,
             Utc::now(),
@@ -592,13 +644,10 @@ impl Store {
             params![tx.last_insert_rowid(), card.to_string(), space.to_string()],
         )?;
         anyhow::ensure!(changed == 1, "This capture is no longer on the canvas.");
-        tx.commit()?;
         Ok(())
     }
 
-    pub fn restore_card(&self, space: Uuid, card: Uuid) -> Result<(Card, Option<Uuid>)> {
-        let mut db = self.db.lock().unwrap();
-        let tx = db.transaction()?;
+    fn restore_block(tx: &Connection, space: Uuid, card: Uuid) -> Result<Card> {
         let space_id = space.to_string();
         let card_id = card.to_string();
         let changed = tx.execute(
@@ -624,21 +673,23 @@ impl Store {
             read_card(rows.next()?.context("Missing capture")?, annotations)?
         };
         event(
-            &tx,
+            tx,
             space,
             card,
             Utc::now(),
             EventKind::Restored,
             "Restored capture",
         )?;
-        let next = latest_deleted(&tx, &space_id)?;
-        tx.commit()?;
-        Ok((restored, next))
+        Ok(restored)
     }
 
     pub fn save_link(&self, space: Uuid, link: &BlockLink) -> Result<()> {
+        Self::put_link(&self.db.lock().unwrap(), space, link)
+    }
+
+    fn put_link(tx: &Connection, space: Uuid, link: &BlockLink) -> Result<()> {
         anyhow::ensure!(link.source != link.target, "Choose two different blocks.");
-        let changed = self.db.lock().unwrap().execute(
+        let changed = tx.execute(
             "INSERT INTO block_links (source, target, label)
              SELECT src.id, dst.id, ?4 FROM cards src, cards dst
              WHERE src.id = ?1 AND dst.id = ?2 AND src.space = ?3 AND dst.space = ?3
@@ -656,12 +707,16 @@ impl Store {
     }
 
     pub fn remove_link(&self, space: Uuid, source: Uuid, target: Uuid) -> Result<()> {
-        self.db.lock().unwrap().execute(
+        Self::delete_link(&self.db.lock().unwrap(), space, source, target)?;
+        Ok(())
+    }
+
+    fn delete_link(tx: &Connection, space: Uuid, source: Uuid, target: Uuid) -> Result<usize> {
+        Ok(tx.execute(
             "DELETE FROM block_links WHERE source = ?1 AND target = ?2
              AND EXISTS (SELECT 1 FROM cards WHERE id = ?1 AND space = ?3)",
             params![source.to_string(), target.to_string(), space.to_string()],
-        )?;
-        Ok(())
+        )?)
     }
 
     pub fn timeline(&self, space: Uuid) -> Result<Vec<Event>> {
@@ -864,6 +919,31 @@ fn event(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn invalid_member_rolls_back_mixed_selection_deletion() -> Result<()> {
+        let library = tempfile::tempdir()?;
+        let store = Store::open(library.path().into())?;
+        let space = store.create("Inbox".into())?.id;
+        let first = store.add_text(space, "first".into(), None)?;
+        let second = store.add_text(space, "second".into(), None)?;
+        let link = BlockLink {
+            source: first.id,
+            target: second.id,
+            label: "related".into(),
+        };
+        store.save_link(space, &link)?;
+        assert!(
+            store
+                .change_presence(space, &[first.id, Uuid::new_v4()], &[link], false)
+                .is_err()
+        );
+        let loaded = store.load()?;
+        assert_eq!(loaded[0].cards.len(), 2);
+        assert_eq!(loaded[0].links.len(), 1);
+        assert_eq!(store.timeline(space)?.len(), 2);
+        Ok(())
+    }
+
     #[test]
     fn append_captures_rolls_back_all_blocks_of_a_clip() -> Result<()> {
         let library = tempfile::tempdir()?;
