@@ -1027,8 +1027,16 @@ impl Workspace {
     }
 
     /// Links two blocks right away, then offers the label editor. Esc keeps the link unlabelled.
-    fn connect(&mut self, source: Uuid, target: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+    /// Reports and returns true while another canvas change is still saving.
+    fn link_change_blocked(&mut self, cx: &mut Context<Self>) -> bool {
         if self.changing_deletion {
+            self.report(true, "Wait for the current canvas change to finish.", cx);
+        }
+        self.changing_deletion
+    }
+
+    fn connect(&mut self, source: Uuid, target: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        if self.link_change_blocked(cx) {
             return;
         }
         let space = self.space().id;
@@ -1100,7 +1108,7 @@ impl Workspace {
     /// Saves the label being typed. `refocus` returns the keyboard to the canvas; when the field
     /// lost focus to something else, that keeps it.
     fn save_link(&mut self, refocus: bool, window: &mut Window, cx: &mut Context<Self>) {
-        if self.changing_deletion {
+        if self.link_change_blocked(cx) {
             return;
         }
         let Some((source, target)) = self.link_edit.take() else {
@@ -1142,6 +1150,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.link_change_blocked(cx) {
+            return;
+        }
         self.unlink(source, target);
         self.link_edit = None;
         self.focus.focus(window, cx);
