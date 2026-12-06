@@ -355,6 +355,23 @@ impl Workspace {
             }
         })
         .detach();
+        // Pick up config.toml edits, such as a new theme from dotfiles, when the window returns.
+        cx.observe_window_activation(window, |this, window, cx| {
+            if !window.is_window_active() {
+                return;
+            }
+            if crate::config::reload(cx) {
+                ThemePreference::current(cx).apply(window.appearance(), cx);
+                window.refresh();
+            }
+            if let Some(error) = cx
+                .try_global::<crate::config::Loaded>()
+                .and_then(|loaded| loaded.error.clone())
+            {
+                this.report(true, error, cx);
+            }
+        })
+        .detach();
         let workspace = cx.weak_entity();
         let chat = cx.new(|cx| {
             ChatPane::new(

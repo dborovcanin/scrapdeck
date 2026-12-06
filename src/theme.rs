@@ -104,6 +104,10 @@ impl ThemePreference {
             colors.ring = colors.primary;
             colors.selection = colors.primary.opacity(0.25);
         });
+        if let Some(loaded) = cx.try_global::<crate::config::Loaded>() {
+            let config = loaded.config.clone();
+            Theme::update(cx, |theme| config.apply(mode.is_dark(), theme));
+        }
     }
 }
 

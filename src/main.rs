@@ -1,4 +1,5 @@
 mod agent;
+mod config;
 mod theme;
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 mod tray;
@@ -76,6 +77,10 @@ fn run() -> Result<()> {
             return;
         }
         gpui_component::init(cx);
+        config::reload(cx);
+        if let Some(error) = &cx.global::<config::Loaded>().error {
+            eprintln!("Scrapdeck: {error}");
+        }
         let preference = theme::ThemePreference::load().unwrap_or_else(|error| {
             eprintln!("Scrapdeck: {error:#}");
             theme::ThemePreference::default()
@@ -222,6 +227,11 @@ fn open_workspace(store: &store::Store, cx: &mut App) -> Result<()> {
             cx,
         ))),
         window_min_size: Some(size(px(675.), px(440.))),
+        window_background: if config::current(cx).transparent() {
+            WindowBackgroundAppearance::Transparent
+        } else {
+            WindowBackgroundAppearance::Opaque
+        },
         ..Default::default()
     };
     let store = store.clone();
