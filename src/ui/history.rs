@@ -608,12 +608,16 @@ impl Workspace {
                             .gap_3()
                             .rounded_md()
                             .p_3()
-                            .bg(colors.secondary)
                             .border_1()
-                            .border_color(if history.selected == index {
-                                colors.primary
-                            } else {
-                                colors.secondary
+                            .map(|row| {
+                                if history.selected == index {
+                                    row.bg(colors.primary.opacity(0.18))
+                                        .border_color(colors.primary)
+                                } else {
+                                    row.bg(colors.secondary)
+                                        .border_color(colors.secondary)
+                                        .hover(|row| row.border_color(colors.border))
+                                }
                             })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if this.history.selected != index {
