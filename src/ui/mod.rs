@@ -12,6 +12,7 @@ pub mod picker;
 #[cfg(target_os = "linux")]
 pub use history::add_to_canvas;
 pub mod reminder;
+mod resize;
 mod search;
 mod selection;
 mod undo;
@@ -338,6 +339,7 @@ pub struct Workspace {
     pan: Option<PanGesture>,
     dragged_card: Rc<Cell<Option<Uuid>>>,
     card_grab: Option<(Uuid, Point<Pixels>)>,
+    resizing: Option<resize::ResizeGesture>,
     theme_picker: Entity<SelectState<Vec<ThemePreference>>>,
     chat: Entity<ChatPane>,
     chat_open: bool,
@@ -512,6 +514,7 @@ impl Workspace {
             pan: None,
             dragged_card: Rc::default(),
             card_grab: None,
+            resizing: None,
             theme_picker,
             chat,
             chat_open: false,
@@ -1786,7 +1789,8 @@ impl Workspace {
                     this.start_box(event, cx);
                 }),
             )
-            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+                this.drag_resize(event, window, cx);
                 this.drag_box(event, cx);
                 if let Some(pan) = &this.pan {
                     if event.pressed_button == Some(pan.button) {
@@ -1800,14 +1804,16 @@ impl Workspace {
             }))
             .on_mouse_up(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
+                cx.listener(|this, _, window, cx| {
+                    this.end_resize(window, cx);
                     this.end_box(cx);
                     this.stop_pan(MouseButton::Left, cx)
                 }),
             )
             .on_mouse_up_out(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
+                cx.listener(|this, _, window, cx| {
+                    this.end_resize(window, cx);
                     this.end_box(cx);
                     this.stop_pan(MouseButton::Left, cx)
                 }),
@@ -2247,6 +2253,9 @@ impl Workspace {
                                 })),
                         ),
                 )
+            })
+            .when(zoom >= CONTROLS_ZOOM && !self.pan_mode, |tile| {
+                tile.children(self.resize_handles(card, cx))
             })
             .on_drag(
                 MoveCard {

@@ -25,6 +25,8 @@ pub(super) enum Change {
         links: Vec<BlockLink>,
         restore: bool,
     },
+    /// A block's size, as (width, height), before and after.
+    Resize(Uuid, (f32, f32), (f32, f32)),
     /// A link before and after the change, `None` where it did not exist.
     Link(Option<BlockLink>, Option<BlockLink>),
 }
@@ -55,6 +57,7 @@ impl Change {
                 restore: !restore,
             },
             Self::Link(before, after) => Self::Link(after, before),
+            Self::Resize(id, before, after) => Self::Resize(id, after, before),
         }
     }
 
@@ -83,6 +86,7 @@ impl Change {
                 return presence(&[], std::slice::from_ref(link), false);
             }
             Self::Link(None, None) => {}
+            &Self::Resize(id, _, (width, height)) => store.resize_card(space, id, width, height)?,
         }
         Ok(Committed::Geometry)
     }
@@ -191,8 +195,10 @@ impl Workspace {
         self.changing_deletion = true;
         self.reload_revision += 1;
         // Moves show at once, so a dropped block does not jump back while the write lands.
-        if let Change::Move(moves) = &change {
-            self.place(canvas, moves, true);
+        match &change {
+            Change::Move(moves) => self.place(canvas, moves, true),
+            &Change::Resize(id, _, size) => self.set_size(canvas, id, size),
+            _ => {}
         }
         let operation = change.clone();
         let reply = self
@@ -212,8 +218,10 @@ impl Workspace {
                         }
                     }
                     Err(error) => {
-                        if let Change::Move(moves) = &change {
-                            this.place(canvas, moves, false);
+                        match &change {
+                            Change::Move(moves) => this.place(canvas, moves, false),
+                            &Change::Resize(id, size, _) => this.set_size(canvas, id, size),
+                            _ => {}
                         }
                         let message = match replay {
                             Some(redo) => {
@@ -335,6 +343,12 @@ impl Workspace {
                 "Selection restored"
             }
             Change::Selection { .. } => "Selection deleted",
+            &Change::Resize(id, _, size) => {
+                if let Some(card) = space.cards.iter_mut().find(|card| card.id == id) {
+                    (card.width, card.height) = size;
+                }
+                "Block size saved"
+            }
             Change::Add(_) => "Blocks restored",
             Change::Delete(_) => "Blocks deleted",
         };
