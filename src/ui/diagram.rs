@@ -1,13 +1,19 @@
+//! Links drawn as curves between the facing sides of two blocks, like a canvas of index cards:
+//! each leaves one block straight out of a side and bends into the side of the other.
+
 use super::card_bounds;
 use crate::store::Space;
-use gpui::{Bounds, Pixels, Point, Size, point, px, size};
+use gpui::{Bounds, PathBuilder, Pixels, Point, point, px, size};
 use std::collections::HashMap;
 use uuid::Uuid;
 
-const CLEARANCE: f32 = 12.;
+/// Links sharing a side are spread this far apart at most, in canvas units.
+const LANE_SPACING: f32 = 14.;
+/// Curve samples used to hit-test a link.
+const SAMPLES: usize = 24;
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum Side {
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(super) enum Side {
     Left,
     Right,
     Top,
@@ -19,8 +25,27 @@ impl Side {
         matches!(self, Self::Top | Self::Bottom)
     }
 
-    fn positive(self) -> bool {
-        matches!(self, Self::Right | Self::Bottom)
+    pub const ALL: [Self; 4] = [Self::Top, Self::Right, Self::Bottom, Self::Left];
+
+    /// The unit direction pointing out of the block from this side.
+    pub fn normal(self) -> Point<f32> {
+        match self {
+            Self::Left => point(-1., 0.),
+            Self::Right => point(1., 0.),
+            Self::Top => point(0., -1.),
+            Self::Bottom => point(0., 1.),
+        }
+    }
+
+    /// The middle of this side of `rect`, moved `lane` along it.
+    pub fn anchor(self, rect: Bounds<Pixels>, lane: Pixels) -> Point<Pixels> {
+        let center = rect.center();
+        match self {
+            Self::Left => point(rect.left(), center.y + lane),
+            Self::Right => point(rect.right(), center.y + lane),
+            Self::Top => point(center.x + lane, rect.top()),
+            Self::Bottom => point(center.x + lane, rect.bottom()),
+        }
     }
 }
 
@@ -36,6 +61,9 @@ pub(super) struct RouteCache {
 }
 
 pub(super) struct Route {
+    /// Start, first control point, second control point, and end of the curve.
+    pub curve: [Point<Pixels>; 4],
+    /// Points along the curve, for hit-testing.
     pub points: Vec<Point<Pixels>>,
     pub label: Point<Pixels>,
     pub bounds: Bounds<Pixels>,
@@ -80,12 +108,12 @@ fn route_links(blocks: &[Block], links: &[(Uuid, Uuid)]) -> Vec<Option<Route>> {
             ports.entry((source, start)).or_default().push(Port {
                 link: index,
                 endpoint: 0,
-                peer_position: axes(to.center(), vertical).y,
+                peer_position: along(to.center(), vertical),
             });
             ports.entry((target, end)).or_default().push(Port {
                 link: index,
                 endpoint: 1,
-                peer_position: axes(from.center(), vertical).y,
+                peer_position: along(from.center(), vertical),
             });
             Some((start, end))
         })
@@ -104,7 +132,7 @@ fn route_links(blocks: &[Block], links: &[(Uuid, Uuid)]) -> Vec<Option<Route>> {
         } else {
             block.size.height
         });
-        let spacing = (edge / (entries.len() as f32 + 1.)).min(15.);
+        let spacing = (edge / (entries.len() as f32 + 1.)).min(LANE_SPACING);
         let center = (entries.len() - 1) as f32 / 2.;
         for (slot, port) in entries.into_iter().enumerate() {
             lanes[port.link][port.endpoint] = px((slot as f32 - center) * spacing);
@@ -117,13 +145,12 @@ fn route_links(blocks: &[Block], links: &[(Uuid, Uuid)]) -> Vec<Option<Route>> {
         .zip(lanes)
         .map(|((&(source, target), sides), lanes)| {
             let (start, end) = sides?;
-            let from = rectangles[&source];
-            let to = rectangles[&target];
-            let vertical = start.vertical();
-            let obstacles = rectangles.iter().filter_map(|(id, rect)| {
-                (*id != source && *id != target).then_some(oriented(*rect, vertical))
-            });
-            Some(route(from, to, start, end, lanes, obstacles))
+            Some(route(
+                start.anchor(rectangles[&source], lanes[0]),
+                start,
+                end.anchor(rectangles[&target], lanes[1]),
+                end,
+            ))
         })
         .collect()
 }
@@ -134,7 +161,7 @@ pub(super) fn drag_routes(
     moving: Block,
     peers: &[(Uuid, Bounds<Pixels>, bool)],
     zoom: f32,
-) -> Vec<Vec<Point<Pixels>>> {
+) -> Vec<[Point<Pixels>; 4]> {
     let world = |bounds: Bounds<Pixels>| {
         Bounds::new(
             bounds.origin / zoom,
@@ -158,10 +185,11 @@ pub(super) fn drag_routes(
     route_links(&blocks, &links)
         .into_iter()
         .flatten()
-        .map(|route| route.points.into_iter().map(|point| point * zoom).collect())
+        .map(|route| route.curve.map(|point| point * zoom))
         .collect()
 }
 
+/// The sides two blocks link through: the pair that face each other across the wider gap.
 fn facing_sides(from: Bounds<Pixels>, to: Bounds<Pixels>) -> (Side, Side) {
     let delta = to.center() - from.center();
     let horizontal_gap = delta.x.abs() - (from.size.width + to.size.width) / 2.;
@@ -183,151 +211,60 @@ fn facing_sides(from: Bounds<Pixels>, to: Bounds<Pixels>) -> (Side, Side) {
         (negative, positive)
     };
     if gap < px(0.) {
-        // Overlapping blocks can connect around a shared outside edge.
+        // Overlapping blocks connect around a shared outside edge.
         (start, start)
     } else {
         (start, end)
     }
 }
 
-fn axes(point: Point<Pixels>, vertical: bool) -> Point<Pixels> {
-    if vertical {
-        gpui::point(point.y, point.x)
-    } else {
-        point
-    }
+/// The position along a side: x for a top or bottom side, y for a left or right one.
+fn along(point: Point<Pixels>, vertical: bool) -> Pixels {
+    if vertical { point.x } else { point.y }
 }
 
-fn oriented(rect: Bounds<Pixels>, vertical: bool) -> Bounds<Pixels> {
-    let Size { width, height } = rect.size;
-    Bounds::new(
-        axes(rect.origin, vertical),
-        if vertical {
-            size(height, width)
-        } else {
-            rect.size
-        },
-    )
+/// How far a curve's control points reach out of its sides.
+fn reach(start: Point<Pixels>, end: Point<Pixels>) -> Pixels {
+    px((distance(start, end) * 0.45).clamp(24., 220.))
 }
 
-fn anchor(rect: Bounds<Pixels>, side: Side, lane: Pixels) -> Point<Pixels> {
-    point(
-        if side.positive() {
-            rect.origin.x + rect.size.width
-        } else {
-            rect.origin.x
-        },
-        rect.center().y + lane,
-    )
+fn distance(a: Point<Pixels>, b: Point<Pixels>) -> f32 {
+    f32::from(a.x - b.x).hypot(f32::from(a.y - b.y))
 }
 
-fn route(
-    from: Bounds<Pixels>,
-    to: Bounds<Pixels>,
-    start_side: Side,
-    end_side: Side,
-    lanes: [Pixels; 2],
-    obstacles: impl Iterator<Item = Bounds<Pixels>>,
-) -> Route {
-    let vertical = start_side.vertical();
-    let from = oriented(from, vertical);
-    let to = oriented(to, vertical);
-    let start = anchor(from, start_side, lanes[0]);
-    let end = anchor(to, end_side, lanes[1]);
-    let same_edge = start_side == end_side;
-    let stub = if same_edge {
-        px(CLEARANCE)
-    } else {
-        ((end.x - start.x).abs() / 3.).min(px(CLEARANCE))
-    };
-    let start_guard = start.x + if start_side.positive() { stub } else { -stub };
-    let end_guard = end.x + if end_side.positive() { stub } else { -stub };
-    let initial_bend = if same_edge {
-        if start_side.positive() {
-            start_guard.max(end_guard)
-        } else {
-            start_guard.min(end_guard)
-        }
-    } else {
-        (start.x + end.x) / 2.
-    };
-
-    let straight = vec![
+/// The curve from a block's side to the pointer while a new link is being drawn.
+pub(super) fn open_curve(
+    start: Point<Pixels>,
+    side: Side,
+    end: Point<Pixels>,
+) -> [Point<Pixels>; 4] {
+    let normal = side.normal();
+    let reach = reach(start, end);
+    [
         start,
-        point(initial_bend, start.y),
-        point(initial_bend, end.y),
+        start + point(reach * normal.x, reach * normal.y),
         end,
-    ];
-    let min_x = start.x.min(end.x).min(initial_bend);
-    let max_x = start.x.max(end.x).max(initial_bend);
-    let nearby: Vec<_> = obstacles
-        .filter(|rect| {
-            rect.origin.x - px(CLEARANCE) <= max_x
-                && rect.origin.x + rect.size.width + px(CLEARANCE) >= min_x
-        })
+        end,
+    ]
+}
+
+fn route(start: Point<Pixels>, start_side: Side, end: Point<Pixels>, end_side: Side) -> Route {
+    let reach = reach(start, end);
+    let out = |side: Side| point(reach * side.normal().x, reach * side.normal().y);
+    let curve = [start, start + out(start_side), end + out(end_side), end];
+    let points: Vec<_> = (0..=SAMPLES)
+        .map(|step| bezier(&curve, step as f32 / SAMPLES as f32))
         .collect();
-    let mut best_score = score(&straight, &nearby);
-    let mut best = straight;
-    if best_score.0 > 0 {
-        let mut lanes = vec![
-            from.origin.y.min(to.origin.y) - px(CLEARANCE),
-            (from.origin.y + from.size.height).max(to.origin.y + to.size.height) + px(CLEARANCE),
-        ];
-        for obstacle in &nearby {
-            if obstacle.origin.y <= start.y.max(end.y) + px(CLEARANCE)
-                && obstacle.origin.y + obstacle.size.height >= start.y.min(end.y) - px(CLEARANCE)
-            {
-                lanes.push(obstacle.origin.y - px(CLEARANCE));
-                lanes.push(obstacle.origin.y + obstacle.size.height + px(CLEARANCE));
-            }
-        }
-        let middle = (start.y + end.y) / 2.;
-        lanes.sort_unstable_by(|a, b| {
-            f32::from((*a - middle).abs())
-                .total_cmp(&f32::from((*b - middle).abs()))
-                .then_with(|| f32::from(*a).total_cmp(&f32::from(*b)))
-        });
-        lanes.dedup();
-        let (start_guard, end_guard) = if same_edge {
-            (initial_bend, initial_bend)
-        } else {
-            (start_guard, end_guard)
-        };
-        // Try a small number of nearby corridors. The least obstructed route wins.
-        for lane in lanes.into_iter().take(12) {
-            let candidate = vec![
-                start,
-                point(start_guard, start.y),
-                point(start_guard, lane),
-                point(end_guard, lane),
-                point(end_guard, end.y),
-                end,
-            ];
-            let candidate_score = score(&candidate, &nearby);
-            if candidate_score < best_score {
-                best = candidate;
-                best_score = candidate_score;
-            }
-        }
-    }
-    let label = best
-        .windows(2)
-        .max_by(|a, b| length(a[0], a[1]).total_cmp(&length(b[0], b[1])))
-        .map_or(start, |segment| (segment[0] + segment[1]) / 2.);
-    let mut points: Vec<_> = best
-        .into_iter()
-        .map(|point| axes(point, vertical))
-        .collect();
-    points.dedup();
-    let (mut min, mut max) = (points[0], points[0]);
-    for p in &points {
+    let (mut min, mut max) = (curve[0], curve[0]);
+    for p in &curve {
         min = point(min.x.min(p.x), min.y.min(p.y));
         max = point(max.x.max(p.x), max.y.max(p.y));
     }
-    let margin = px(CLEARANCE);
+    let margin = px(LANE_SPACING);
     Route {
+        label: bezier(&curve, 0.5),
+        curve,
         points,
-        label: axes(label, vertical),
         bounds: Bounds::new(
             min - point(margin, margin),
             size(max.x - min.x + margin * 2., max.y - min.y + margin * 2.),
@@ -335,31 +272,41 @@ fn route(
     }
 }
 
-fn length(a: Point<Pixels>, b: Point<Pixels>) -> f32 {
-    f32::from((a.x - b.x).abs() + (a.y - b.y).abs())
+fn bezier(curve: &[Point<Pixels>; 4], t: f32) -> Point<Pixels> {
+    let u = 1. - t;
+    curve[0] * (u * u * u)
+        + curve[1] * (3. * u * u * t)
+        + curve[2] * (3. * u * t * t)
+        + curve[3] * (t * t * t)
 }
 
-fn score(points: &[Point<Pixels>], obstacles: &[Bounds<Pixels>]) -> (usize, f32) {
-    let hits = obstacles
-        .iter()
-        .filter(|rect| {
-            points
-                .windows(2)
-                .any(|segment| intersects(segment[0], segment[1], **rect))
-        })
-        .count();
-    let distance = points
-        .windows(2)
-        .map(|segment| length(segment[0], segment[1]))
-        .sum();
-    (hits, distance)
-}
-
-fn intersects(a: Point<Pixels>, b: Point<Pixels>, rect: Bounds<Pixels>) -> bool {
-    let gap = px(6.);
-    let min = rect.origin - point(gap, gap);
-    let max = rect.origin + point(rect.size.width + gap, rect.size.height + gap);
-    a.x.min(b.x) < max.x && a.x.max(b.x) > min.x && a.y.min(b.y) < max.y && a.y.max(b.y) > min.y
+/// Adds a link's curve to `line` and its arrowhead to `heads`, offset by `origin`. `size` is the
+/// arrowhead's length in screen pixels.
+pub(super) fn append_curve(
+    line: &mut PathBuilder,
+    heads: &mut PathBuilder,
+    curve: &[Point<Pixels>; 4],
+    origin: Point<Pixels>,
+    size: f32,
+) {
+    let [start, first, second, end] = curve.map(|point| origin + point);
+    line.move_to(start);
+    line.cubic_bezier_to(end, first, second);
+    // The arrow points along the curve's last stretch.
+    let Some(behind) = [second, first, start]
+        .into_iter()
+        .find(|point| *point != end)
+    else {
+        return;
+    };
+    let length = distance(end, behind);
+    let direction = (end - behind) / length;
+    let normal = point(-direction.y, direction.x);
+    let base = end - direction * size;
+    heads.move_to(end);
+    heads.line_to(base + normal * (size * 0.45));
+    heads.line_to(base - normal * (size * 0.45));
+    heads.close();
 }
 
 #[cfg(test)]
@@ -390,27 +337,26 @@ mod tests {
             let peers = peers.map(|(id, at, outgoing)| (id, scale(at, zoom), outgoing));
             let routes = drag_routes(scaled, &peers, zoom);
             assert_eq!(routes.len(), 2);
-            let ends = [*routes[0].last().unwrap(), *routes[1].first().unwrap()];
+            let ends = [routes[0][3], routes[1][0]];
             assert!(ends[0].x != ends[1].x, "{ends:?}");
             assert!(ends.iter().all(|end| end.y == px(400.) * zoom), "{ends:?}");
         }
     }
 
     #[test]
-    fn routes_around_a_block_and_keeps_the_arrow_attached() {
-        let (a, b, blocker) = (Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3));
-        let bounds = Bounds::new(point(px(310.), px(20.)), size(px(WIDTH), px(HEIGHT)));
-        let routes = route_links(
-            &[(a, block(0., 0.)), (b, block(640., 90.)), (blocker, bounds)],
-            &[(a, b)],
-        );
+    fn curves_leave_and_enter_facing_sides_head_on() {
+        let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let routes = route_links(&[(a, block(0., 0.)), (b, block(640., 90.))], &[(a, b)]);
         let route = routes[0].as_ref().unwrap();
-        assert_eq!(route.points[0].x, px(WIDTH));
-        assert_eq!(route.points.last().unwrap().x, px(640.));
-        for segment in route.points.windows(2) {
-            assert!(segment[0].x == segment[1].x || segment[0].y == segment[1].y);
-            assert!(!intersects(segment[0], segment[1], bounds));
-        }
+        let [start, first, second, end] = route.curve;
+        assert_eq!(start, point(px(WIDTH), px(HEIGHT / 2.)));
+        assert_eq!(end, point(px(640.), px(90. + HEIGHT / 2.)));
+        // Straight out of the right side, straight into the left side.
+        assert!(first.x > start.x && first.y == start.y);
+        assert!(second.x < end.x && second.y == end.y);
+        assert_eq!(route.points.first(), Some(&start));
+        assert_eq!(route.points.last(), Some(&end));
+        assert!(route.bounds.contains(&route.label));
     }
 
     #[test]
@@ -422,8 +368,17 @@ mod tests {
         );
         let outgoing = routes[0].as_ref().unwrap();
         let incoming = routes[1].as_ref().unwrap();
-        assert_ne!(outgoing.points[0].x, incoming.points.last().unwrap().x);
-        assert_eq!(outgoing.points[0].y, px(-320. + HEIGHT));
-        assert_eq!(incoming.points.last().unwrap().y, px(-320. + HEIGHT));
+        assert_ne!(outgoing.curve[0].x, incoming.curve[3].x);
+        assert_eq!(outgoing.curve[0].y, px(-320. + HEIGHT));
+        assert_eq!(incoming.curve[3].y, px(-320. + HEIGHT));
+    }
+
+    #[test]
+    fn resized_blocks_attach_links_to_their_own_edges() {
+        let (a, b) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let wide = Bounds::new(point(px(0.), px(0.)), size(px(600.), px(400.)));
+        let routes = route_links(&[(a, wide), (b, block(900., 100.))], &[(a, b)]);
+        let route = routes[0].as_ref().unwrap();
+        assert_eq!(route.curve[0], point(px(600.), px(200.)));
     }
 }

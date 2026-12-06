@@ -58,23 +58,37 @@ impl Workspace {
         cx.notify();
     }
 
-    /// The block under a window position, counting its connector handle.
-    fn card_at(&self, position: Point<Pixels>) -> Option<Uuid> {
+    /// The block under a window position, or within `margin` screen pixels of it.
+    fn card_near(&self, position: Point<Pixels>, margin: f32) -> Option<Uuid> {
         let at = self.world_point(position);
         let (x, y) = (f32::from(at.x), f32::from(at.y));
+        let margin = margin / self.space().zoom;
         self.space()
             .cards
             .iter()
             .rev()
             .find(|card| {
-                ((card.x - 4.)..=(card.x + card.width + 16.)).contains(&x)
-                    && ((card.y - 4.)..=(card.y + card.height + 4.)).contains(&y)
+                ((card.x - margin)..=(card.x + card.width + margin)).contains(&x)
+                    && ((card.y - margin)..=(card.y + card.height + margin)).contains(&y)
             })
             .map(|card| card.id)
     }
 
+    pub(super) fn card_at(&self, position: Point<Pixels>) -> Option<Uuid> {
+        self.card_near(position, 4.)
+    }
+
+    /// Shows the link handles of the block under the pointer, or of one it just left for them.
+    pub(super) fn hover_card(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let hovered = self.card_near(position, 14.);
+        if hovered != self.hovered_card {
+            self.hovered_card = hovered;
+            cx.notify();
+        }
+    }
+
     /// The link whose line passes within reach of a window position.
-    fn link_at(&self, position: Point<Pixels>) -> Option<(Uuid, Uuid)> {
+    pub(super) fn link_at(&self, position: Point<Pixels>) -> Option<(Uuid, Uuid)> {
         let at = self.world_point(position);
         let space = self.space();
         let reach = LINK_REACH / space.zoom;
@@ -457,7 +471,10 @@ mod tests {
                                 let route = cache.get(view.space())[0]
                                     .as_ref()
                                     .ok_or_else(|| anyhow::anyhow!("link has no route"))?;
-                                (route.points[0], route.points[1])
+                                {
+                                    let middle = route.points.len() / 2;
+                                    (route.points[middle], route.points[middle + 1])
+                                }
                             };
                             let middle = point((a.x + b.x) / 2., (a.y + b.y) / 2.);
                             let zoom = view.space().zoom;

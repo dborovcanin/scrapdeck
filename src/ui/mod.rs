@@ -176,6 +176,8 @@ struct ConnectBlock {
 struct ConnectorPreview {
     viewport: Rc<Cell<Bounds<Pixels>>>,
     socket: Point<Pixels>,
+    side: diagram::Side,
+    zoom: f32,
     cursor_offset: Point<Pixels>,
 }
 
@@ -189,7 +191,8 @@ impl Render for ConnectorPreview {
             (cursor.x - bounds.origin.x).clamp(px(0.), bounds.size.width),
             (cursor.y - bounds.origin.y).clamp(px(0.), bounds.size.height),
         );
-        let bend = (start.x + end.x) / 2.;
+        let curve = diagram::open_curve(start, self.side, end);
+        let arrow = arrow_size(self.zoom);
         let color = cx.theme().colors.primary;
         div().relative().child(
             div()
@@ -203,12 +206,7 @@ impl Render for ConnectorPreview {
                     canvas(
                         |_, _, _| {},
                         move |bounds, _, window, _| {
-                            let points = [start, point(bend, start.y), point(bend, end.y), end];
-                            let mut path = PathBuilder::stroke(px(1.5));
-                            append_connector(&mut path, &points, bounds.origin);
-                            if let Ok(path) = path.build() {
-                                window.paint_path(path, color);
-                            }
+                            paint_curves(window, bounds.origin, &[curve], 2., arrow, color);
                         },
                     )
                     .absolute()
@@ -260,6 +258,7 @@ impl Render for DragPreview {
             self.zoom,
         );
         let color = cx.theme().colors.muted_foreground.opacity(0.82);
+        let arrow = arrow_size(self.zoom);
         div().relative().child(
             div()
                 .absolute()
@@ -273,13 +272,7 @@ impl Render for DragPreview {
                         canvas(
                             |_, _, _| {},
                             move |bounds, _, window, _| {
-                                let mut path = PathBuilder::stroke(px(1.4));
-                                for points in &related {
-                                    append_connector(&mut path, points, bounds.origin);
-                                }
-                                if let Ok(path) = path.build() {
-                                    window.paint_path(path, color);
-                                }
+                                paint_curves(window, bounds.origin, &related, 1.8, arrow, color);
                             },
                         )
                         .absolute()
@@ -339,6 +332,8 @@ pub struct Workspace {
     pan: Option<PanGesture>,
     dragged_card: Rc<Cell<Option<Uuid>>>,
     card_grab: Option<(Uuid, Point<Pixels>)>,
+    /// The block under the pointer, which shows its link handles.
+    hovered_card: Option<Uuid>,
     resizing: Option<resize::ResizeGesture>,
     theme_picker: Entity<SelectState<Vec<ThemePreference>>>,
     chat: Entity<ChatPane>,
@@ -514,6 +509,7 @@ impl Workspace {
             pan: None,
             dragged_card: Rc::default(),
             card_grab: None,
+            hovered_card: None,
             resizing: None,
             theme_picker,
             chat,
@@ -1787,10 +1783,18 @@ impl Workspace {
                 cx.listener(|this, event: &MouseDownEvent, window, cx| {
                     this.focus.focus(window, cx);
                     this.start_box(event, cx);
+                    // Double-clicking a link's line names it.
+                    if event.click_count >= 2
+                        && this.card_at(event.position).is_none()
+                        && let Some((source, target)) = this.link_at(event.position)
+                    {
+                        this.edit_link(source, target, window, cx);
+                    }
                 }),
             )
             .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
                 this.drag_resize(event, window, cx);
+                this.hover_card(event.position, cx);
                 this.drag_box(event, cx);
                 if let Some(pan) = &this.pan {
                     if event.pressed_button == Some(pan.button) {
@@ -1826,6 +1830,13 @@ impl Workspace {
                 MouseButton::Middle,
                 cx.listener(|this, _, _, cx| this.stop_pan(MouseButton::Middle, cx)),
             )
+            .on_hover(cx.listener(|this, hovered: &bool, window, cx| {
+                // Hovering a link handle also leaves the board, so only leaving its area counts.
+                if !hovered && !this.viewport.get().contains(&window.mouse_position()) {
+                    this.hovered_card = None;
+                    cx.notify();
+                }
+            }))
             .on_scroll(cx.listener(|this, event: &ScrollEvent, _, cx| {
                 if this.pan.is_some() || cx.has_active_drag() {
                     return;
@@ -1925,11 +1936,15 @@ impl Workspace {
             .when(
                 zoom >= CONTROLS_ZOOM && !self.pan_mode && self.pan.is_none(),
                 |board| {
-                    board.children(space.cards.iter().filter_map(|card| {
+                    let hovered = self
+                        .hovered_card
+                        .filter(|id| {
+                            self.dragged_card.get() != Some(*id) && self.resizing.is_none()
+                        })
+                        .and_then(|id| space.cards.iter().find(|card| card.id == id));
+                    board.children(hovered.into_iter().flat_map(|card| {
                         let position = offset + point(px(card.x * zoom), px(card.y * zoom));
-                        (in_view(position, card_size(card, zoom))
-                            && self.dragged_card.get() != Some(card.id))
-                        .then(|| self.connector_handle(card, position, zoom, cx))
+                        self.connector_handles(card, position, zoom, cx)
                     }))
                 },
             )
@@ -1999,11 +2014,12 @@ impl Workspace {
                 continue;
             }
             let (source, target) = (link.source, link.target);
-            let points = route.points.iter().map(|point| offset + *point * zoom);
-            if self.selected_links.contains(&(source, target)) {
-                chosen.push(points.collect::<Vec<_>>());
+            let curve = route.curve.map(|point| offset + point * zoom);
+            let selected = self.selected_links.contains(&(source, target));
+            if selected {
+                chosen.push(curve);
             } else {
-                lines.push(points.collect::<Vec<_>>());
+                lines.push(curve);
             }
             let at = offset + route.label * zoom;
             if self.link_edit == Some((source, target)) {
@@ -2013,39 +2029,71 @@ impl Workspace {
             if zoom < CONTROLS_ZOOM || (visible.size.width > px(0.) && !visible.contains(&at)) {
                 continue;
             }
-            let caption = if link.label.is_empty() {
-                "↗".to_owned()
+            // Like a canvas of index cards: a label sits on its line, and an unlabelled link
+            // offers one only while it is selected.
+            let only = selected && self.selected_links.len() == 1 && self.selected.is_empty();
+            if link.label.is_empty() && !only {
+                continue;
+            }
+            let label = if link.label.is_empty() {
+                div().italic().child("Add label")
             } else {
-                excerpt(&link.label, 28)
-            };
-            let tooltip = if link.label.is_empty() {
-                "Add a relationship label".into()
-            } else {
-                link.label.clone()
+                div().child(excerpt(&link.label, 40))
             };
             overlay = overlay.child(
                 div()
                     .absolute()
-                    .left(at.x - px(90.))
-                    .top(at.y - px(10.))
-                    .w(px(180.))
+                    .left(at.x - px(120.))
+                    .top(at.y - px(12.))
+                    .w(px(240.))
                     .flex()
                     .justify_center()
                     .child(
-                        Button::new(SharedString::from(format!("link-{source}-{target}")))
-                            .small()
-                            .h(px(20.))
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1p5()
+                            .h(px(24.))
                             .px_2()
-                            .text_xs()
+                            .rounded_md()
                             .bg(colors.background)
-                            .border_1()
-                            .border_color(colors.border)
-                            .label(caption)
-                            .tooltip(tooltip)
-                            .accessibility_label("Edit relationship")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.edit_link(source, target, window, cx)
-                            })),
+                            .when(selected, |pill| {
+                                pill.border_1().border_color(colors.primary)
+                            })
+                            .text_xs()
+                            .occlude()
+                            .child(
+                                label
+                                    .id(SharedString::from(format!("link-{source}-{target}")))
+                                    .text_color(if link.label.is_empty() {
+                                        colors.muted_foreground
+                                    } else {
+                                        colors.foreground
+                                    })
+                                    .cursor_pointer()
+                                    .tooltip(|window, cx| {
+                                        Tooltip::new("Edit label").build(window, cx)
+                                    })
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.edit_link(source, target, window, cx)
+                                    })),
+                            )
+                            .when(only, |pill| {
+                                pill.child(
+                                    div()
+                                        .id("remove-selected-link")
+                                        .cursor_pointer()
+                                        .text_color(colors.muted_foreground)
+                                        .hover(|icon| icon.text_color(colors.danger))
+                                        .child(Icon::new(IconName::Trash).size_3p5())
+                                        .tooltip(|window, cx| {
+                                            Tooltip::new("Remove link").build(window, cx)
+                                        })
+                                        .on_click(cx.listener(move |this, _, window, cx| {
+                                            this.remove_link(source, target, window, cx)
+                                        })),
+                                )
+                            }),
                     ),
             );
         }
@@ -2053,20 +2101,10 @@ impl Workspace {
             canvas(
                 |_, _, _| {},
                 move |bounds, _, window, _| {
-                    let mut path = PathBuilder::stroke(px(1.4));
-                    for points in &lines {
-                        append_connector(&mut path, points, bounds.origin);
-                    }
-                    if let Ok(path) = path.build() {
-                        window.paint_path(path, colors.muted_foreground.opacity(0.82));
-                    }
-                    let mut path = PathBuilder::stroke(px(2.4));
-                    for points in &chosen {
-                        append_connector(&mut path, points, bounds.origin);
-                    }
-                    if let Ok(path) = path.build() {
-                        window.paint_path(path, colors.primary);
-                    }
+                    let arrow = arrow_size(zoom);
+                    let line = colors.muted_foreground.opacity(0.82);
+                    paint_curves(window, bounds.origin, &lines, 1.8, arrow, line);
+                    paint_curves(window, bounds.origin, &chosen, 2.6, arrow, colors.primary);
                 },
             )
             .absolute()
@@ -2114,59 +2152,69 @@ impl Workspace {
             )
     }
 
-    fn connector_handle(
+    /// Dots on the middle of each side of a block. Dragging one to another block links them;
+    /// clicking one starts a link to the next block clicked.
+    fn connector_handles(
         &self,
         card: &Card,
         position: Point<Pixels>,
         zoom: f32,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let (id, width, height) = (card.id, card.width, card.height);
+    ) -> Vec<Stateful<Div>> {
+        let id = card.id;
         let space = self.space().id;
         let colors = cx.theme().colors;
-        let viewport = self.viewport.clone();
-        let center = position + point(px(width * zoom), px(height * zoom / 2.));
-        div()
-            .id(SharedString::from(format!("connector-{id}")))
-            .absolute()
-            .top(center.y - px(8.))
-            .left(center.x - px(8.))
-            .size(px(16.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .occlude()
-            .cursor(CursorStyle::Crosshair)
-            .child(
+        let tile = Bounds::new(position, card_size(card, zoom));
+        diagram::Side::ALL
+            .into_iter()
+            .map(|side| {
+                let viewport = self.viewport.clone();
+                let center = side.anchor(tile, px(0.));
                 div()
-                    .size(px(9.))
+                    .id(SharedString::from(format!("connector-{side:?}-{id}")))
+                    .absolute()
+                    .top(center.y - px(9.))
+                    .left(center.x - px(9.))
+                    .size(px(18.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
                     .rounded_full()
-                    .bg(colors.background)
-                    .border_1()
-                    .border_color(colors.muted_foreground),
-            )
-            .hover(move |handle| handle.rounded_full().bg(colors.primary.opacity(0.35)))
-            .tooltip(|_, cx| {
-                cx.new(|_| Tooltip::new("Drag to another block to connect it"))
-                    .into()
-            })
-            .on_click(cx.listener(move |this, _, window, cx| {
-                cx.stop_propagation();
-                this.start_link(id, window, cx);
-            }))
-            .on_drop(cx.listener(move |this, link: &ConnectBlock, window, cx| {
-                this.connect_block(link, id, window, cx);
-            }))
-            .on_drag(
-                ConnectBlock { space, source: id },
-                move |_, cursor_offset, _, cx| {
-                    cx.new(|_| ConnectorPreview {
-                        socket: viewport.get().origin + center,
-                        viewport: viewport.clone(),
-                        cursor_offset,
+                    .occlude()
+                    .cursor(CursorStyle::Crosshair)
+                    .child(
+                        div()
+                            .size(px(10.))
+                            .rounded_full()
+                            .bg(colors.background)
+                            .border_2()
+                            .border_color(colors.primary),
+                    )
+                    .hover(move |handle| handle.bg(colors.primary.opacity(0.3)))
+                    .tooltip(|window, cx| {
+                        Tooltip::new("Drag to another block to link it").build(window, cx)
                     })
-                },
-            )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        this.start_link(id, window, cx);
+                    }))
+                    .on_drop(cx.listener(move |this, link: &ConnectBlock, window, cx| {
+                        this.connect_block(link, id, window, cx);
+                    }))
+                    .on_drag(
+                        ConnectBlock { space, source: id },
+                        move |_, cursor_offset, _, cx| {
+                            cx.new(|_| ConnectorPreview {
+                                socket: viewport.get().origin + center,
+                                side,
+                                zoom,
+                                viewport: viewport.clone(),
+                                cursor_offset,
+                            })
+                        },
+                    )
+            })
+            .collect()
     }
 
     fn tile(
@@ -3281,42 +3329,33 @@ impl Render for Workspace {
     }
 }
 
-fn append_connector(path: &mut PathBuilder, points: &[Point<Pixels>], origin: Point<Pixels>) {
-    let Some(first) = points.first() else { return };
-    path.move_to(origin + *first);
-    for points in points.windows(3) {
-        let (previous, corner, next) = (points[0], points[1], points[2]);
-        let before = corner - previous;
-        let after = next - corner;
-        let before_length = connector_length(before);
-        let after_length = connector_length(after);
-        let radius = (before_length / 2.).min(after_length / 2.).min(6.);
-        if radius > 0. {
-            path.line_to(origin + corner - before * (radius / before_length));
-            path.curve_to(
-                origin + corner + after * (radius / after_length),
-                origin + corner,
-            );
-        } else {
-            path.line_to(origin + corner);
-        }
+/// Paints link curves in one color, `width` thick, with arrowheads `arrow` long.
+fn paint_curves(
+    window: &mut Window,
+    origin: Point<Pixels>,
+    curves: &[[Point<Pixels>; 4]],
+    width: f32,
+    arrow: f32,
+    color: Hsla,
+) {
+    if curves.is_empty() {
+        return;
     }
-    let end = *points.last().expect("connector has a first point");
-    path.line_to(origin + end);
-    if let Some(previous) = points.iter().rev().find(|point| **point != end) {
-        let final_segment = end - *previous;
-        let length = connector_length(final_segment);
-        let direction = final_segment / length;
-        let normal = point(-direction.y, direction.x);
-        let tail = end - direction * length.min(8.);
-        path.move_to(origin + tail + normal * 4.);
-        path.line_to(origin + end);
-        path.line_to(origin + tail - normal * 4.);
+    let mut line = PathBuilder::stroke(px(width));
+    let mut heads = PathBuilder::fill();
+    for curve in curves {
+        diagram::append_curve(&mut line, &mut heads, curve, origin, arrow);
+    }
+    if let Ok(path) = line.build() {
+        window.paint_path(path, color);
+    }
+    if let Ok(path) = heads.build() {
+        window.paint_path(path, color);
     }
 }
 
-fn connector_length(delta: Point<Pixels>) -> f32 {
-    f32::from(delta.x).hypot(f32::from(delta.y))
+fn arrow_size(zoom: f32) -> f32 {
+    (12. * zoom).clamp(6., 14.)
 }
 
 /// A block's place and size on the canvas, in canvas units.
