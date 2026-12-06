@@ -13,6 +13,10 @@ use std::{
 use uuid::Uuid;
 
 pub const MIN_ZOOM: f32 = 0.125;
+pub const BLOCK_WIDTH: f32 = 214.;
+pub const BLOCK_HEIGHT: f32 = 166.;
+pub const BLOCK_GAP: f32 = 23.;
+const STALE_IMPORT: std::time::Duration = std::time::Duration::from_secs(600);
 pub const MAX_ZOOM: f32 = 2.0;
 
 pub type Timestamp = DateTime<Utc>;
@@ -137,11 +141,18 @@ impl Store {
     }
 
     pub fn recover(&self) -> Result<()> {
-        // Startup owns the library lock, so no incoming import can be in staging.
+        // Agent tools can import while the desktop starts, so only stale files are orphans.
+        let stale = |entry: &fs::DirEntry| {
+            entry
+                .metadata()
+                .and_then(|metadata| metadata.modified())
+                .is_ok_and(|modified| modified.elapsed().is_ok_and(|age| age >= STALE_IMPORT))
+        };
         for entry in fs::read_dir(self.root.join("staging"))? {
             let entry = entry?;
             if entry.file_type()?.is_file()
                 && entry.file_name().to_string_lossy().starts_with("import-")
+                && stale(&entry)
             {
                 fs::remove_file(entry.path())?;
             }
@@ -157,6 +168,7 @@ impl Store {
                     .file_stem()
                     .and_then(|stem| stem.to_str())
                     .is_some_and(|stem| Uuid::parse_str(stem).is_ok())
+                && stale(&entry)
                 && !referenced.exists([name.to_string_lossy().as_ref()])?
             {
                 fs::remove_file(entry.path())?;
@@ -171,6 +183,7 @@ impl Store {
                 && path.extension().is_some_and(|extension| extension == "png")
                 && let Some(id) = path.file_stem().and_then(|stem| stem.to_str())
                 && Uuid::parse_str(id).is_ok()
+                && stale(&entry)
                 && !card.exists([id])?
             {
                 fs::remove_file(path)?;
@@ -336,6 +349,32 @@ impl Store {
         event(&tx, space, card.id, card.captured_at, "Captured")?;
         tx.commit()?;
         Ok(())
+    }
+
+    /// Adds a text or link block below the existing blocks, for agents and scripts.
+    pub fn add_text(&self, space: Uuid, text: String, annotation: Option<String>) -> Result<Card> {
+        anyhow::ensure!(!text.trim().is_empty(), "Enter some text.");
+        anyhow::ensure!(text.len() <= 1024 * 1024, "Text is larger than 1 MiB.");
+        let (x, y) = self.reader.lock().unwrap().query_row(
+            "SELECT coalesce(min(x), ?2), coalesce(max(y) + ?3, ?2) FROM cards
+             WHERE space = ?1 AND deleted_seq IS NULL",
+            params![space.to_string(), BLOCK_GAP, BLOCK_HEIGHT + BLOCK_GAP],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        let mut card = Card {
+            id: Uuid::new_v4(),
+            captured_at: Utc::now(),
+            content: Content::text(text),
+            annotations: Vec::new(),
+            x,
+            y,
+        };
+        self.save(space, &card)?;
+        if let Some(note) = annotation.filter(|note| !note.trim().is_empty()) {
+            card.annotations
+                .push(self.save_annotation(space, card.id, None, note)?);
+        }
+        Ok(card)
     }
 
     pub fn save_annotation(
@@ -949,13 +988,21 @@ mod tests {
         store.select(space.id)?;
         let orphan = Uuid::new_v4().to_string();
         let orphan_path = store.path(&orphan)?;
+        let recent = store.path(&Uuid::new_v4().to_string())?;
+        let staged = temp.path().join("staging/import-interrupted");
         fs::write(&orphan_path, b"interrupted")?;
-        fs::write(temp.path().join("staging/import-interrupted"), b"partial")?;
+        fs::write(&staged, b"partial")?;
+        fs::write(&recent, b"agent import in progress")?;
+        let old = std::time::SystemTime::now() - 2 * STALE_IMPORT;
+        for path in [&orphan_path, &staged] {
+            File::options().write(true).open(path)?.set_modified(old)?;
+        }
         drop(store);
 
         let store = Store::open(temp.path().into())?;
         store.recover()?;
         assert!(!orphan_path.exists());
+        assert!(recent.exists());
         assert_eq!(fs::read_dir(temp.path().join("staging"))?.count(), 0);
         assert_eq!(fs::read(path)?, b"sample");
         assert_eq!(store.active()?, Some(space.id));

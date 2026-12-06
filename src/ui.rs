@@ -7,7 +7,7 @@ mod history;
 
 use crate::{
     chat::ChatPane,
-    store::{BlockLink, Card, Content, Event, MAX_ZOOM, MIN_ZOOM, Space, Store, Timestamp},
+    store::{self, BlockLink, Card, Content, Event, MAX_ZOOM, MIN_ZOOM, Space, Store, Timestamp},
     theme::ThemePreference,
 };
 use chrono::{Local, Utc};
@@ -29,9 +29,9 @@ use std::{
 };
 use uuid::Uuid;
 
-const WIDTH: f32 = 214.;
-const HEIGHT: f32 = 166.;
-const MARGIN: f32 = 23.;
+const WIDTH: f32 = store::BLOCK_WIDTH;
+const HEIGHT: f32 = store::BLOCK_HEIGHT;
+const MARGIN: f32 = store::BLOCK_GAP;
 
 actions!(
     scrapdeck,
@@ -390,6 +390,50 @@ impl Workspace {
 
     fn space(&self) -> &Space {
         &self.spaces[self.active]
+    }
+
+    /// Reads the library again after another process, such as an agent, changed it.
+    pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let store = self.store.clone();
+        let task = cx.background_spawn(async move { store.load() });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok(spaces) if !spaces.is_empty() => this.replace_spaces(spaces, window, cx),
+                Ok(_) => {}
+                Err(error) => this.report(true, format!("{error:#}"), cx),
+            });
+        })
+        .detach();
+    }
+
+    fn replace_spaces(&mut self, spaces: Vec<Space>, window: &mut Window, cx: &mut Context<Self>) {
+        let active = self.space().id;
+        self.spaces = spaces;
+        match self.spaces.iter().position(|space| space.id == active) {
+            Some(index) => self.active = index,
+            None => {
+                self.active = 0;
+                self.switch(0, window, cx);
+            }
+        }
+        let space = self.space();
+        let stale = |id: &Uuid| !space.cards.iter().any(|card| card.id == *id);
+        let stale_panel = match self.panel {
+            Panel::Card(id) => stale(&id),
+            Panel::Link(source, target) => stale(&source) || stale(&target),
+            _ => false,
+        };
+        if self.link_source.as_ref().is_some_and(stale) {
+            self.link_source = None;
+        }
+        if stale_panel {
+            self.set_panel(Panel::Closed, window, cx);
+        }
+        if self.timeline.is_some() {
+            self.load_timeline(window, cx);
+        }
+        cx.notify();
     }
 
     pub fn can_close(&mut self, cx: &mut Context<Self>) -> bool {
@@ -1140,8 +1184,14 @@ impl Workspace {
                     match result {
                         Ok(card) => {
                             saved += 1;
-                            this.spaces[index].cards.push(card);
-                            if this.active == index && single && this.panel == Panel::Closed {
+                            let active = this.space().id == space;
+                            if let Some(target) =
+                                this.spaces.iter_mut().find(|item| item.id == space)
+                                && !target.cards.iter().any(|item| item.id == card.id)
+                            {
+                                target.cards.push(card);
+                            }
+                            if active && single && this.panel == Panel::Closed {
                                 this.set_panel(Panel::Card(id), window, cx);
                             }
                         }
@@ -1151,7 +1201,7 @@ impl Workspace {
                 });
             }
             let _ = this.update_in(cx, |this, window, cx| {
-                if this.active == index && this.timeline.is_some() {
+                if this.space().id == space && this.timeline.is_some() {
                     this.load_timeline(window, cx);
                 }
                 if failures.is_empty() {

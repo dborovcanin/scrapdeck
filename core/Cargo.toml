@@ -8,6 +8,7 @@ publish = false
 [dependencies]
 anyhow = "1"
 chrono = { version = "0.4", features = ["serde"] }
+directories = "6"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 mime_guess = "2"
 rusqlite = { version = "=0.43.0", features = ["bundled"] }

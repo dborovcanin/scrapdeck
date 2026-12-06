@@ -1,6 +1,6 @@
-use crate::store::{Content, Store, Timestamp};
+use crate::store::{Annotation, Card, Content, Store, Timestamp};
 use anyhow::Result;
-use rusqlite::params;
+use rusqlite::{OptionalExtension, params};
 use serde::Serialize;
 use uuid::Uuid;
 
@@ -18,7 +18,91 @@ pub struct Hit {
     pub captured_at: Timestamp,
 }
 
+/// A block with its canvas and the blocks it is linked to.
+pub struct Block {
+    pub canvas: Uuid,
+    pub canvas_name: String,
+    pub card: Card,
+    pub links: Vec<Neighbor>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Neighbor {
+    pub block: Uuid,
+    pub title: String,
+    pub label: String,
+    pub outgoing: bool,
+}
+
 impl Store {
+    /// A live block by ID, with annotations and links to other live blocks.
+    pub fn block(&self, id: Uuid) -> Result<Option<Block>> {
+        let db = self.reader.lock().unwrap();
+        let id = id.to_string();
+        let found = db
+            .query_row(
+                "SELECT cards.space, spaces.name, cards.id, cards.captured_at, cards.content,
+                    cards.x, cards.y
+                 FROM cards JOIN spaces ON spaces.id = cards.space
+                 WHERE cards.id = ?1 AND cards.deleted_seq IS NULL",
+                [&id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((canvas, canvas_name, captured_at, content, x, y)) = found else {
+            return Ok(None);
+        };
+        let annotations = db
+            .prepare_cached("SELECT seq, body FROM annotations WHERE card = ?1 ORDER BY seq")?
+            .query_map([&id], |row| {
+                Ok(Annotation {
+                    id: row.get(0)?,
+                    body: row.get(1)?,
+                })
+            })?
+            .collect::<rusqlite::Result<_>>()?;
+        let mut statement = db.prepare_cached(
+            "SELECT other.id, other.content, links.label, links.source = ?1
+             FROM block_links links
+             JOIN cards other ON other.id = iif(links.source = ?1, links.target, links.source)
+             WHERE (links.source = ?1 OR links.target = ?1) AND other.deleted_seq IS NULL
+             ORDER BY links.rowid",
+        )?;
+        let mut rows = statement.query([&id])?;
+        let mut links = Vec::new();
+        while let Some(row) = rows.next()? {
+            let content: Content = serde_json::from_str(row.get_ref(1)?.as_str()?)?;
+            links.push(Neighbor {
+                block: Uuid::parse_str(row.get_ref(0)?.as_str()?)?,
+                title: title(content.label()),
+                label: row.get(2)?,
+                outgoing: row.get(3)?,
+            });
+        }
+        Ok(Some(Block {
+            canvas: Uuid::parse_str(&canvas)?,
+            canvas_name,
+            card: Card {
+                id: Uuid::parse_str(&id)?,
+                captured_at: captured_at.parse()?,
+                content: serde_json::from_str(&content)?,
+                annotations,
+                x,
+                y,
+            },
+            links,
+        }))
+    }
+
     /// Ranks live blocks by full-text relevance. An empty query lists the newest blocks.
     pub fn search(&self, query: &str, canvas: Option<Uuid>, limit: usize) -> Result<Vec<Hit>> {
         let db = self.reader.lock().unwrap();
@@ -148,10 +232,21 @@ mod tests {
         let hits = store.search("cafe", None, 10)?;
         assert_eq!(hits[0].canvas_name, "Research");
         assert!(hits[0].snippet.contains("Café"));
+        let block = store.block(second.id)?.expect("linked block");
+        assert_eq!(block.card.annotations[0].body, "Quarterly budget");
+        assert_eq!(block.links[0].block, first.id);
+        assert!(!block.links[0].outgoing);
+        let added = store.add_text(other.id, "Agent note".into(), Some("Why".into()))?;
+        assert_eq!(
+            added.y,
+            foreign.y + crate::store::BLOCK_HEIGHT + crate::store::BLOCK_GAP
+        );
+        assert_eq!(ids("agent why", None)?, [added.id]);
         store.remove_link(canvas.id, first.id, second.id)?;
         assert!(ids("explains", None)?.is_empty());
         store.delete_space(other.id)?;
         assert_eq!(ids("latency", None)?, [first.id]);
+        assert!(store.block(added.id)?.is_none());
         Ok(())
     }
 }

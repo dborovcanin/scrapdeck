@@ -6,7 +6,7 @@ mod ui;
 
 use anyhow::{Context, Result};
 use gpui::*;
-use scrapdeck_core::store;
+use scrapdeck_core::{library::Signal, store};
 use std::{cell::RefCell, fs::OpenOptions, path::PathBuf, rc::Rc};
 
 fn main() {
@@ -37,13 +37,7 @@ fn run() -> Result<()> {
         }
         _ => anyhow::bail!("Usage: scrapdeck [--service | --history]"),
     };
-    let root = match std::env::var_os("SCRAPDECK_DATA_DIR") {
-        Some(path) => std::path::absolute(PathBuf::from(path))?,
-        None => directories::ProjectDirs::from("", "", "scrapdeck")
-            .context("Could not find the application data directory")?
-            .data_dir()
-            .to_path_buf(),
-    };
+    let root = scrapdeck_core::library::directory()?;
     std::fs::create_dir_all(&root)?;
     let lock = OpenOptions::new()
         .create(true)
@@ -103,8 +97,11 @@ fn run() -> Result<()> {
         if let Some(signals) = signals {
             let store = store.clone();
             cx.spawn(async move |cx| {
-                while let Ok(history) = signals.recv().await {
-                    let result = cx.update(|cx| open_requested_view(&store, history, cx));
+                while let Ok(signal) = signals.recv().await {
+                    let result = cx.update(|cx| match signal {
+                        Signal::Reload => reload_workspace(cx),
+                        _ => open_requested_view(&store, signal == Signal::History, cx),
+                    });
                     if let Err(error) = result {
                         eprintln!("Scrapdeck: activation failed: {error:#}");
                     }
@@ -141,22 +138,38 @@ fn run() -> Result<()> {
 fn open_requested_view(store: &store::Store, history: bool, cx: &mut App) -> Result<()> {
     activate_workspace(store, cx)?;
     #[cfg(target_os = "linux")]
-    if history
-        && let Some(window) = cx
-            .windows()
-            .first()
-            .and_then(|window| window.downcast::<gpui_component::Root>())
-    {
-        window.update(cx, |root, window, cx| {
-            if let Ok(workspace) = root.view().clone().downcast::<ui::Workspace>() {
-                workspace.update(cx, |workspace, cx| {
-                    workspace.open_clipboard_history(window, cx)
-                });
-            }
+    if history && let Some((window, workspace)) = workspace(cx) {
+        window.update(cx, |_, window, cx| {
+            workspace.update(cx, |workspace, cx| {
+                workspace.open_clipboard_history(window, cx)
+            })
         })?;
     }
     #[cfg(not(target_os = "linux"))]
     let _ = history;
+    Ok(())
+}
+
+fn workspace(cx: &mut App) -> Option<(WindowHandle<gpui_component::Root>, Entity<ui::Workspace>)> {
+    let window = cx
+        .windows()
+        .first()
+        .and_then(|window| window.downcast::<gpui_component::Root>())?;
+    let workspace = window
+        .read_with(cx, |root, _| {
+            root.view().clone().downcast::<ui::Workspace>().ok()
+        })
+        .ok()??;
+    Some((window, workspace))
+}
+
+/// Another process, such as the MCP server, changed the library.
+fn reload_workspace(cx: &mut App) -> Result<()> {
+    if let Some((window, workspace)) = workspace(cx) {
+        window.update(cx, |_, window, cx| {
+            workspace.update(cx, |workspace, cx| workspace.reload(window, cx))
+        })?;
+    }
     Ok(())
 }
 
@@ -177,20 +190,10 @@ fn activate_workspace(store: &store::Store, cx: &mut App) -> Result<()> {
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn quit_from_tray(store: &store::Store, cx: &mut App) -> Result<()> {
-    if let Some(window) = cx
-        .windows()
-        .first()
-        .and_then(|window| window.downcast::<gpui_component::Root>())
+    if let Some((_, workspace)) = workspace(cx)
+        && !workspace.update(cx, |workspace, cx| workspace.can_close(cx))
     {
-        let can_close = window.update(cx, |root, _, cx| {
-            let workspace = root.view().clone().downcast::<ui::Workspace>().ok();
-            workspace.is_none_or(|workspace| {
-                workspace.update(cx, |workspace, cx| workspace.can_close(cx))
-            })
-        })?;
-        if !can_close {
-            return activate_workspace(store, cx);
-        }
+        return activate_workspace(store, cx);
     }
     cx.quit();
     Ok(())
@@ -235,9 +238,9 @@ fn open_workspace(store: &store::Store, cx: &mut App) -> Result<()> {
 }
 
 #[cfg(unix)]
-fn listen(root: &std::path::Path) -> Result<(Socket, async_channel::Receiver<bool>)> {
+fn listen(root: &std::path::Path) -> Result<(Socket, async_channel::Receiver<Signal>)> {
     use std::{io::Read as _, os::unix::net::UnixListener, time::Duration};
-    let path = root.join("scrapdeck.sock");
+    let path = root.join(scrapdeck_core::library::SOCKET);
     match std::fs::symlink_metadata(&path) {
         Ok(metadata) => {
             use std::os::unix::fs::FileTypeExt;
@@ -258,9 +261,9 @@ fn listen(root: &std::path::Path) -> Result<(Socket, async_channel::Receiver<boo
         while let Ok((mut connection, _)) = listener.accept() {
             let mut byte = [0];
             let _ = connection.set_read_timeout(Some(Duration::from_millis(100)));
-            let history = connection.read_exact(&mut byte).is_ok() && byte == *b"H";
+            let signal = Signal::from_byte(connection.read_exact(&mut byte).ok().map(|()| byte[0]));
             if matches!(
-                sender.try_send(history),
+                sender.try_send(signal),
                 Err(async_channel::TrySendError::Closed(_))
             ) {
                 break;
@@ -283,12 +286,15 @@ impl Drop for Socket {
 #[cfg(unix)]
 fn summon(root: &std::path::Path, history: bool) -> Result<()> {
     use std::{io::Write as _, os::unix::net::UnixStream, time::Duration};
-    let socket = root.join("scrapdeck.sock");
+    let socket = root.join(scrapdeck_core::library::SOCKET);
     for _ in 0..30 {
         if let Ok(mut connection) = UnixStream::connect(&socket) {
-            if history {
-                connection.write_all(b"H")?;
-            }
+            let signal = if history {
+                Signal::History
+            } else {
+                Signal::Activate
+            };
+            connection.write_all(&[signal.byte()])?;
             return Ok(());
         }
         std::thread::sleep(Duration::from_millis(50));
