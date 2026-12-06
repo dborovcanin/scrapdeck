@@ -68,7 +68,7 @@ scrapdeck-capture status
 
 Stop it with `systemctl --user stop scrapdeck-capture.service`, or `disable --now` to stop starting it. Its unit is separate from `scrapdeck.service`, which keeps the desktop app ready to open from a shortcut or the tray.
 
-Open **Clipboard history** with **Ctrl+Shift+H** or run `scrapdeck --history` from a desktop shortcut. Search, use the arrow keys to select a result, and press **Enter** to copy it. Images show thumbnails. The list updates as you copy.
+Open **Clipboard history** with **Ctrl+Shift+H** or run `scrapdeck --history` from a desktop shortcut. Search, use the arrow keys to select a result, and press **Enter** to copy it. Images show thumbnails. The list updates as you copy. To act on several items at once, press **Space** on them after moving into the list with the arrow keys, or **Ctrl** click them; then copy their text together, add them to the canvas, or delete them. **Delete** removes the selected items.
 
 To put clipboard items on a canvas, choose **Clipboard** in the canvas toolbar. The sidebar lists recent items with search and thumbnails, and updates as you copy. Drag an item onto the canvas to place it there, or double-click it to add it in the next free spot. Images and paths to existing local files are imported as attachments. The resulting block survives deletion of the source file or history entry.
 

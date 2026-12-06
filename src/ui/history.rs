@@ -3,12 +3,17 @@ use crate::store::{Card, Store};
 use chrono::{DateTime, Local, Utc};
 use gpui::prelude::*;
 use gpui::*;
+use gpui_component::Icon;
 use gpui_component::{
     ActiveTheme as _,
     input::{Input, InputEvent, InputState},
 };
 use scrapdeck_capture::{Command, Entry, Kind, Reply, exchange, request};
-use std::{collections::HashMap, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
 
 pub(super) struct HistoryView {
     pub(super) open: bool,
@@ -26,6 +31,10 @@ pub(super) struct HistoryView {
     clear_confirmation: bool,
     pub(super) message: Option<(bool, String)>,
     scroll: ScrollHandle,
+    /// Entries chosen with Space or Ctrl+click for a bulk action.
+    marked: HashSet<i64>,
+    /// Holds the keyboard while moving through the list, so Space marks instead of typing.
+    list_focus: FocusHandle,
 }
 
 impl HistoryView {
@@ -53,6 +62,8 @@ impl HistoryView {
             clear_confirmation: false,
             message: None,
             scroll: ScrollHandle::new(),
+            marked: HashSet::new(),
+            list_focus: cx.focus_handle(),
         }
     }
 }
@@ -118,6 +129,7 @@ impl Workspace {
         self.history.thumbnails.clear();
         self.history.thumbnail_generation += 1;
         self.history.clear_confirmation = false;
+        self.history.marked.clear();
         self.focus.focus(window, cx);
         if self.clipboard_open {
             self.load_history(None, Duration::ZERO, window, cx);
@@ -139,6 +151,7 @@ impl Workspace {
             self.history.next = None;
             self.history.entries.clear();
             self.history.selected = 0;
+            self.history.marked.clear();
             self.history.thumbnail_generation += 1;
             self.history.scroll.set_offset(point(px(0.), px(0.)));
         }
@@ -267,6 +280,9 @@ impl Workspace {
                 history
                     .thumbnails
                     .retain(|id, _| entries.iter().any(|entry| entry.id == *id));
+                history
+                    .marked
+                    .retain(|id| entries.iter().any(|entry| entry.id == *id));
                 history.entries = entries;
                 history.next = next_before;
                 history.recording = Some(recording);
@@ -359,13 +375,27 @@ impl Workspace {
     }
 
     fn change_history(&mut self, command: Command, window: &mut Window, cx: &mut Context<Self>) {
-        if self.history.changing {
+        self.change_history_all(vec![command], window, cx);
+    }
+
+    /// Sends the commands in order, stopping at the first that fails.
+    fn change_history_all(
+        &mut self,
+        commands: Vec<Command>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.history.changing || commands.is_empty() {
             return;
         }
         self.history.changing = true;
         self.history.clear_confirmation = false;
-        let copied = matches!(command, Command::Restore { .. });
-        let task = cx.background_spawn(async move { request(command) });
+        let copied = matches!(commands[..], [Command::Restore { .. }]);
+        let task = cx.background_spawn(async move {
+            commands
+                .into_iter()
+                .try_for_each(|command| request(command).map(drop))
+        });
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |this, window, cx| {
@@ -385,6 +415,91 @@ impl Workspace {
             });
         })
         .detach();
+        cx.notify();
+    }
+
+    /// Marked entries in list order, or the highlighted one when none is marked.
+    fn chosen_history(&self) -> Vec<i64> {
+        let history = &self.history;
+        if history.marked.is_empty() {
+            return history
+                .entries
+                .get(history.selected)
+                .map(|entry| entry.id)
+                .into_iter()
+                .collect();
+        }
+        history
+            .entries
+            .iter()
+            .map(|entry| entry.id)
+            .filter(|id| history.marked.contains(id))
+            .collect()
+    }
+
+    fn mark_history(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(id) = self.history.entries.get(index).map(|entry| entry.id) else {
+            return;
+        };
+        self.history.selected = index;
+        if !self.history.marked.remove(&id) {
+            self.history.marked.insert(id);
+        }
+        cx.notify();
+    }
+
+    fn delete_chosen_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let commands = self
+            .chosen_history()
+            .into_iter()
+            .map(|id| Command::Delete { id })
+            .collect();
+        self.change_history_all(commands, window, cx);
+    }
+
+    /// Copies the text of every marked entry, one per line. Images are left out.
+    fn copy_marked_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ids = self.chosen_history();
+        let task = cx.background_spawn(async move {
+            let mut texts = Vec::new();
+            let mut images = 0;
+            for id in ids {
+                match exchange(Command::Get { id }, &[])? {
+                    (Reply::Text { text }, _) => texts.push(text),
+                    _ => images += 1,
+                }
+            }
+            anyhow::Ok((texts, images))
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.history.message = Some(match result {
+                    Ok((texts, images)) if !texts.is_empty() => {
+                        cx.write_to_clipboard(ClipboardItem::new_string(texts.join("\n")));
+                        let mut message = format!("Copied {} items", texts.len());
+                        if images > 0 {
+                            message.push_str(&format!(", leaving out {images} images"));
+                        }
+                        (false, message)
+                    }
+                    Ok(_) => (true, "Images can only be copied one at a time.".into()),
+                    Err(error) => (true, format!("{error:#}")),
+                });
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn add_marked_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let ids = self.chosen_history();
+        let count = ids.len();
+        for id in ids {
+            self.add_clip(id, None, window, cx);
+        }
+        self.history.marked.clear();
+        self.history.message = Some((false, format!("Added {count} to {}", self.space().name)));
         cx.notify();
     }
 
@@ -428,31 +543,60 @@ impl Workspace {
                 }),
             )
             .capture_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
-                if !this
-                    .history
-                    .query
-                    .read(cx)
-                    .focus_handle(cx)
-                    .is_focused(window)
-                    || event.keystroke.modifiers.modified()
+                let query = this.history.query.clone();
+                let in_query = query.read(cx).focus_handle(cx).is_focused(window);
+                let in_list = this.history.list_focus.is_focused(window);
+                let keys = &event.keystroke;
+                let modifiers = keys.modifiers;
+                if !(in_query || in_list)
+                    || modifiers.control
+                    || modifiers.alt
+                    || modifiers.platform
                 {
                     return;
                 }
-                match event.keystroke.key.as_str() {
-                    "down" => this.move_history_selection(true, window, cx),
-                    "up" => this.move_history_selection(false, window, cx),
-                    "enter" => {
+                match (keys.key.as_str(), in_list) {
+                    ("down", _) => {
+                        this.history.list_focus.focus(window, cx);
+                        this.move_history_selection(true, window, cx);
+                    }
+                    ("up", true) if this.history.selected == 0 => {
+                        query.update(cx, |query, cx| query.focus(window, cx));
+                    }
+                    ("up", _) => this.move_history_selection(false, window, cx),
+                    ("enter", _) => {
                         if let Some(entry) = this.history.entries.get(this.history.selected) {
                             this.change_history(Command::Restore { id: entry.id }, window, cx);
                         }
+                    }
+                    ("space", true) => this.mark_history(this.history.selected, cx),
+                    ("delete", true) => this.delete_chosen_history(window, cx),
+                    // Typing in the list goes back to the search field.
+                    (_, true) => {
+                        let Some(text) = keys
+                            .key_char
+                            .clone()
+                            .filter(|text| !text.chars().any(char::is_control) && !text.is_empty())
+                        else {
+                            return;
+                        };
+                        query.update(cx, |query, cx| {
+                            query.focus(window, cx);
+                            query.insert(text, window, cx);
+                        });
                     }
                     _ => return,
                 }
                 cx.stop_propagation();
             }))
-            .on_action(
-                cx.listener(|this, _: &super::Dismiss, window, cx| this.close_history(window, cx)),
-            )
+            .on_action(cx.listener(|this, _: &super::Dismiss, window, cx| {
+                if this.history.marked.is_empty() {
+                    this.close_history(window, cx);
+                } else {
+                    this.history.marked.clear();
+                    cx.notify();
+                }
+            }))
             .size_full()
             .flex()
             .flex_col()
@@ -585,9 +729,58 @@ impl Workspace {
                         .child(message.clone()),
                 )
             })
+            .when(!history.marked.is_empty(), |body| {
+                body.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .px_5()
+                        .pb_3()
+                        .child(
+                            div()
+                                .flex_1()
+                                .text_sm()
+                                .child(format!("{} selected", history.marked.len())),
+                        )
+                        .child(
+                            icon_button(cx, "copy-marked", IconName::Copy, "Copy", false).on_click(
+                                cx.listener(|this, _, window, cx| {
+                                    this.copy_marked_history(window, cx)
+                                }),
+                            ),
+                        )
+                        .child(
+                            icon_button(
+                                cx,
+                                "add-marked",
+                                IconName::LayoutDashboard,
+                                "Add to canvas",
+                                false,
+                            )
+                            .on_click(cx.listener(
+                                |this, _, window, cx| this.add_marked_history(window, cx),
+                            )),
+                        )
+                        .child(
+                            icon_button(cx, "delete-marked", IconName::Trash, "Delete", false)
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.delete_chosen_history(window, cx)
+                                })),
+                        )
+                        .child(
+                            icon_button(cx, "clear-marked", IconName::Close, "Clear", false)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.history.marked.clear();
+                                    cx.notify();
+                                })),
+                        ),
+                )
+            })
             .child(
                 div()
                     .id("history-results")
+                    .track_focus(&history.list_focus)
                     .track_scroll(&history.scroll)
                     .overflow_y_scroll()
                     .min_h_0()
@@ -637,26 +830,34 @@ impl Workspace {
                         let date = DateTime::from_timestamp(entry.captured_at, 0)
                             .map(|at| at.with_timezone(&Local).format("%b %d · %H:%M").to_string())
                             .unwrap_or_default();
+                        let marked = history.marked.contains(&id);
                         div()
                             .id(("clipboard-entry", id as u64))
                             .flex()
-                            .items_center()
+                            // Buttons stay at the top however tall the entry is.
+                            .items_start()
                             .gap_3()
                             .rounded_md()
                             .p_3()
                             .border_1()
+                            .bg(if marked {
+                                colors.primary.opacity(0.18)
+                            } else {
+                                colors.secondary
+                            })
                             .map(|row| {
                                 if history.selected == index {
-                                    row.bg(colors.primary.opacity(0.18))
-                                        .border_color(colors.primary)
+                                    row.border_color(colors.primary)
                                 } else {
-                                    row.bg(colors.secondary)
-                                        .border_color(colors.secondary)
+                                    row.border_color(colors.secondary)
                                         .hover(|row| row.border_color(colors.border))
                                 }
                             })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if this.history.selected != index {
+                            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                                this.history.list_focus.focus(window, cx);
+                                if event.modifiers().control || event.modifiers().platform {
+                                    this.mark_history(index, cx);
+                                } else if this.history.selected != index {
                                     this.history.selected = index;
                                     cx.notify();
                                 }
@@ -674,6 +875,13 @@ impl Workspace {
                                             .items_center()
                                             .gap_2()
                                             .text_xs()
+                                            .when(marked, |row| {
+                                                row.child(
+                                                    Icon::new(IconName::Check)
+                                                        .size_4()
+                                                        .text_color(colors.primary),
+                                                )
+                                            })
                                             .child(
                                                 div()
                                                     .rounded_full()
@@ -736,7 +944,11 @@ impl Workspace {
                     .items_center()
                     .gap_3()
                     .child("Open the Clipboard sidebar on a canvas to drag items onto it.")
-                    .child(div().ml_auto().child("↑ ↓ Select · Enter Copy")),
+                    .child(
+                        div()
+                            .ml_auto()
+                            .child("↑ ↓ Move · Space or Ctrl+click Select · Enter Copy"),
+                    ),
             )
     }
 }
