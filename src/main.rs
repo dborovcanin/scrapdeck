@@ -214,9 +214,6 @@ fn summon(root: &std::path::Path) -> Result<()> {
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    if sway("move scratchpad, scratchpad show") {
-        return Ok(());
-    }
     anyhow::bail!(
         "Scrapdeck already owns this library, but its window activation socket is unavailable."
     )
@@ -230,8 +227,9 @@ fn summon(_: &std::path::Path) -> Result<()> {
 pub fn sway(action: &str) -> bool {
     #[cfg(target_os = "linux")]
     if std::env::var_os("SWAYSOCK").is_some() && std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        let pid = std::process::id();
         return std::process::Command::new("swaymsg")
-            .arg(format!(r#"[app_id="^scrapdeck$"] {action}"#))
+            .arg(format!(r#"[app_id="^scrapdeck$" pid={pid}] {action}"#))
             .output()
             .is_ok_and(|output| output.status.success());
     }
