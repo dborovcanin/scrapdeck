@@ -2,30 +2,25 @@
 
 Scrapdeck is a local-first desktop scratchpad built with Rust and GPUI. Paste a thought or screenshot, drop in a file, add an optional note, and get back to what you were doing. Give each project its own canvas, link related blocks, and revisit what you saved in its timeline. A clipboard history with a Rofi-style picker keeps everything you copy a keystroke away. Coding agents can search and add to the same library through MCP.
 
-## Getting started
+## Install
 
-Scrapdeck needs Rust through rustup, Git 2.30 or newer for the SHA-256 repository, and the native build dependencies below. `rust-toolchain.toml` pins Rust.
-
-### Install on Linux
-
-Scrapdeck has three executables. `scrapdeck` opens the desktop app with History and the canvas workspace. `scrapdeck-capture serve` records clipboard history in the background, and its other commands let scripts and Rofi query it. `scrapdeck-mcp` serves the library and clipboard history to agents.
-
-Install the build dependencies for your distribution.
+On Linux, install the build tools and clipboard helpers for your distribution, plus [rustup](https://rustup.rs) if you don't have it.
 
 ```sh
 # Debian or Ubuntu
-sudo apt install build-essential pkg-config libfontconfig-dev libxcb1-dev \
-  libxkbcommon-dev libxkbcommon-x11-dev
+sudo apt install git build-essential pkg-config libfontconfig-dev libxcb1-dev \
+  libxkbcommon-dev libxkbcommon-x11-dev wl-clipboard xclip
 
 # Fedora
-sudo dnf install gcc make pkgconf-pkg-config fontconfig-devel libxcb-devel \
-  libxkbcommon-devel libxkbcommon-x11-devel
+sudo dnf install git gcc make pkgconf-pkg-config fontconfig-devel libxcb-devel \
+  libxkbcommon-devel libxkbcommon-x11-devel wl-clipboard xclip
 
 # Arch Linux
-sudo pacman -S --needed base-devel fontconfig libxcb libxkbcommon libxkbcommon-x11
+sudo pacman -S --needed git base-devel fontconfig libxcb libxkbcommon \
+  libxkbcommon-x11 wl-clipboard xclip
 ```
 
-Clone the repository, install the pinned Rust toolchain, and install Scrapdeck.
+Then download, install, and start Scrapdeck in the background. Run this from a terminal inside your graphical session.
 
 ```sh
 git clone https://github.com/dborovcanin/scrapdeck.git
@@ -33,19 +28,48 @@ cd scrapdeck
 rustup toolchain install
 make install
 export PATH="$HOME/.local/bin:$PATH"
-scrapdeck
+systemctl --user daemon-reload
+systemctl --user import-environment WAYLAND_DISPLAY DISPLAY SWAYSOCK
+systemctl --user enable --now scrapdeck-capture.service scrapdeck.service
 ```
 
-By default, the executables go in `~/.local/bin`. The launcher, icon, and systemd user units go under `~/.local/share`. Add the PATH line to your shell startup file if needed. Run the desktop in a Wayland or X11 session with a compatible graphics driver. The file picker uses your desktop portal.
+That's it. Clipboard history is recording, and Scrapdeck waits in the tray. Open it with `scrapdeck`, from your app launcher, or from the tray icon. Run `scrapdeck --pick` for the clipboard picker. Add the `PATH` line to your shell startup file if `~/.local/bin` isn't on your path yet.
 
-Use `make install-capture` for the capture service and CLI alone. This target needs the Rust toolchain and a C build toolchain for bundled SQLite. Use `make install-desktop` for just the app and its launcher, icon, and optional desktop service.
+Both services start with your graphical session. If your compositor does not start `graphical-session.target`, as plain Sway does not, start them from its config instead:
+
+```sway
+exec systemctl --user import-environment WAYLAND_DISPLAY DISPLAY SWAYSOCK && systemctl --user start scrapdeck-capture.service scrapdeck.service
+```
+
+To update, run this in the checkout:
+
+```sh
+git pull && make install && systemctl --user restart scrapdeck-capture.service scrapdeck.service
+```
+
+To uninstall, stop the services and remove the installed files. Your library and clipboard history stay in `~/.local/share`.
+
+```sh
+systemctl --user disable --now scrapdeck-capture.service scrapdeck.service
+rm ~/.local/bin/scrapdeck ~/.local/bin/scrapdeck-capture ~/.local/bin/scrapdeck-mcp \
+  ~/.local/share/applications/scrapdeck.desktop ~/.local/share/pixmaps/scrapdeck.png \
+  ~/.local/share/systemd/user/scrapdeck.service ~/.local/share/systemd/user/scrapdeck-capture.service
+```
+
+### Other install options
+
+Scrapdeck has three executables. `scrapdeck` is the desktop app. `scrapdeck-capture serve` records clipboard history, and its other commands let scripts and Rofi query it. `scrapdeck-mcp` serves the library and clipboard history to agents. Building needs Git 2.30 or newer for the SHA-256 repository, and `rust-toolchain.toml` pins Rust.
+
+`make install` puts the executables in `~/.local/bin` and the launcher, icon, and systemd user units under `~/.local/share`. Use `make install-capture` for the capture service and CLI alone, or `make install-desktop` for the app, its launcher, and its service.
 
 ```sh
 make install PREFIX=/usr/local
 make install PREFIX=/usr DESTDIR="$PWD/package"
 ```
 
-`PREFIX` sets the install location, and `BINDIR` and `DATADIR` override individual directories. `DESTDIR` stages the install for packaging. [Linux CI](.github/workflows/ci.yml) also produces a staged x86-64 install archive in the GitHub Actions run artifacts.
+`PREFIX` sets the install location, and `BINDIR` and `DATADIR` override individual directories. `DESTDIR` stages the install for packaging. A custom `DATADIR` must be on the systemd user manager's unit search path for the services to be found. [Linux CI](.github/workflows/ci.yml) also produces a staged x86-64 install archive in the GitHub Actions run artifacts.
+
+The desktop needs a Wayland or X11 session with a compatible graphics driver. The file picker uses your desktop portal.
 
 ### Build on macOS or Windows
 
@@ -53,26 +77,15 @@ Use a native Rust toolchain with Xcode command-line tools on macOS or the Visual
 
 ## Clipboard history on Linux
 
-Install `wl-clipboard` for Wayland or `xclip` for native X11. Wayland requires clipboard data-control support, as provided by Sway. X11 uses XFixes selection events. Scrapdeck uses Wayland when both are available.
+The install above starts recording with your session through `scrapdeck-capture.service`. Check it with `scrapdeck-capture status`, and stop it with `systemctl --user stop scrapdeck-capture.service`, or `disable --now` to stop starting it. Without the service, **Start recording** in **Clipboard history** launches it in the background, and `scrapdeck-capture serve` runs it in the foreground.
 
-The quickest start is **Start recording** in **Clipboard history**. It launches the capture service in the background, and recording continues after the window closes. From a terminal inside your graphical session, `scrapdeck-capture serve` does the same in the foreground.
-
-To start recording with every graphical session, enable the systemd user unit. Your session must export `WAYLAND_DISPLAY` or `DISPLAY` to the user manager, as most desktops and the Sway systemd integration do.
-
-```sh
-systemctl --user daemon-reload
-systemctl --user import-environment WAYLAND_DISPLAY  # or DISPLAY on native X11
-systemctl --user enable --now scrapdeck-capture.service
-scrapdeck-capture status
-```
-
-Stop it with `systemctl --user stop scrapdeck-capture.service`, or `disable --now` to stop starting it. Its unit is separate from `scrapdeck.service`, which keeps the desktop app ready to open from a shortcut or the tray.
+Recording uses `wl-clipboard` on Wayland or `xclip` on native X11, and prefers Wayland when both are available. Wayland requires clipboard data-control support, as provided by Sway. X11 uses XFixes selection events.
 
 Open **Clipboard history** with **Ctrl+Shift+H** or run `scrapdeck --history` from a desktop shortcut. Search, use the arrow keys to select a result, and press **Enter** to copy it. Images show thumbnails. The list updates as you copy. To act on several items at once, press **Space** on them after moving into the list with the arrow keys, or **Ctrl** click them; then copy their text together, add them to the canvas, or delete them. **Delete** removes the selected items.
 
 To put clipboard items on a canvas, choose **Clipboard** in the canvas toolbar. The sidebar lists recent items with search and thumbnails, and updates as you copy. Drag an item onto the canvas to place it there, or double-click it to add it in the next free spot. Images and paths to existing local files are imported as attachments. The resulting block survives deletion of the source file or history entry.
 
-The service stores text, links, file paths, and the original bytes of PNG clipboard images. It caps individual text items at 1 MiB and PNGs at 16 MiB and 16 megapixels. Up to 1,000 entries share a 32 MiB text and search-index budget and a 128 MiB budget for images and thumbnails. The service skips clipboard offers carrying a supported sensitive hint. Unmarked clipboard content may be saved. **Pause** persists across restarts. **Clear** deletes saved history. The history database lives in `$XDG_DATA_HOME/scrapdeck-capture` (default `~/.local/share/scrapdeck-capture`). Raw history is outside the canvas chat context.
+The service stores text, links, file paths, and the original bytes of PNG clipboard images. It caps individual text items at 1 MiB and PNGs at 16 MiB and 16 megapixels. By default it keeps up to 10,000 entries within 128 MiB of text and search index and 512 MiB of images and thumbnails, dropping the oldest entries to make room. Change these limits, or ask to be notified instead, in [`[clipboard]`](#configuration) of `config.toml`. The service skips clipboard offers carrying a supported sensitive hint. Unmarked clipboard content may be saved. **Pause** persists across restarts. **Clear** deletes saved history. The history database lives in `$XDG_DATA_HOME/scrapdeck-capture` (default `~/.local/share/scrapdeck-capture`). Raw history is outside the canvas chat context.
 
 ### Clipboard picker
 
@@ -175,21 +188,11 @@ bindsym $mod+Shift+h exec scrapdeck --history
 bindsym $mod+v exec scrapdeck --pick
 ```
 
-### Optional desktop service
+### Desktop service
 
-The installed systemd user service keeps Scrapdeck ready in the background. The launcher and shortcut open its window on demand. Closing the window leaves the service running so you can reopen it in the same session.
+`scrapdeck.service`, started by the install above, keeps Scrapdeck ready in the background. The launcher, the tray, and shortcuts open its window instantly, and closing the window leaves the service running. Without it, each `scrapdeck` command starts the app and closing its last window exits. Stop it with `systemctl --user stop scrapdeck.service`, or `disable --now` to stop starting it.
 
-Close any standalone Scrapdeck window before starting the service. From a terminal inside Sway, run:
-
-```sh
-systemctl --user daemon-reload
-systemctl --user import-environment WAYLAND_DISPLAY SWAYSOCK
-systemctl --user start scrapdeck.service
-```
-
-To start it with Sway, add `exec systemctl --user import-environment WAYLAND_DISPLAY SWAYSOCK && systemctl --user start scrapdeck.service` to your Sway config. Stop it with `systemctl --user stop scrapdeck.service`. The default user install puts the unit under `~/.local/share/systemd/user`. A custom `DATADIR` must be on the user manager's unit search path for it to find the unit.
-
-## Appearance
+## Configuration
 
 Choose Light, Dark, or System with **Theme** in the sidebar. To match a desktop theme, create `config.toml` in the Scrapdeck config directory, `~/.config/scrapdeck/config.toml` on Linux. Every key is optional. Colours in `[colors]` apply to both modes, and `[colors.dark]` or `[colors.light]` override them for one mode. Scrapdeck reads the file again whenever its window is activated, so a theme script can rewrite it while the app runs.
 
