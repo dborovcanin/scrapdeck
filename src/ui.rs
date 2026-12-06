@@ -1,0 +1,1247 @@
+use crate::store::{Card, Content, Event, Space, Store, Timestamp};
+use chrono::{Local, Utc};
+use gpui::prelude::*;
+use gpui::*;
+use gpui_component::input::{Input, InputState, Textarea, TextareaState};
+use std::{cell::Cell, path::PathBuf, rc::Rc};
+use uuid::Uuid;
+
+const SIDEBAR: u32 = 0x171c1d;
+const BOARD: u32 = 0x1d2323;
+const PANEL: u32 = 0x212827;
+const TILE: u32 = 0x293230;
+const LINE: u32 = 0x3d4946;
+const TEXT: u32 = 0xf0efe7;
+const MUTED: u32 = 0xaebbb2;
+const ACCENT: u32 = 0xc8dcab;
+const ERROR: u32 = 0xffb8a5;
+const WIDTH: f32 = 214.;
+const HEIGHT: f32 = 166.;
+const MARGIN: f32 = 23.;
+
+actions!(scrapdeck, [CaptureClipboard, Compose, Submit, Dismiss]);
+
+pub fn bind_keys(cx: &mut App) {
+    let (paste, force_paste, compose, submit) = if cfg!(target_os = "macos") {
+        ("cmd-v", "cmd-shift-v", "cmd-n", "cmd-enter")
+    } else {
+        ("ctrl-v", "ctrl-shift-v", "ctrl-n", "ctrl-enter")
+    };
+    cx.bind_keys([
+        KeyBinding::new(paste, CaptureClipboard, Some("ScrapdeckCanvas")),
+        KeyBinding::new(force_paste, CaptureClipboard, Some("Scrapdeck")),
+        KeyBinding::new(compose, Compose, Some("Scrapdeck")),
+        KeyBinding::new(submit, Submit, Some("Scrapdeck")),
+        KeyBinding::new("escape", Dismiss, Some("Scrapdeck")),
+    ]);
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Panel {
+    Closed,
+    Write,
+    Space,
+    Card(Uuid),
+}
+
+enum Capture {
+    Text(String),
+    File(PathBuf),
+    Image(Image),
+}
+
+struct MoveCard(Uuid);
+
+struct DragPreview;
+impl Render for DragPreview {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .w(px(WIDTH))
+            .h(px(34.))
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(ACCENT))
+            .bg(rgb(TILE))
+    }
+}
+
+pub struct Workspace {
+    store: Store,
+    spaces: Vec<Space>,
+    active: usize,
+    panel: Panel,
+    focus: FocusHandle,
+    scroll: ScrollHandle,
+    origin: Rc<Cell<Point<Pixels>>>,
+    note: Entity<TextareaState>,
+    name: Entity<InputState>,
+    annotation: Entity<TextareaState>,
+    pending: Vec<(Uuid, Uuid, Point<Pixels>)>,
+    saving_annotation: bool,
+    creating: bool,
+    timeline: Option<Vec<Event>>,
+    timeline_generation: u64,
+    status: Option<(bool, String)>,
+}
+
+impl Workspace {
+    pub fn new(
+        store: Store,
+        spaces: Vec<Space>,
+        active: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        Self {
+            store,
+            spaces,
+            active,
+            focus,
+            panel: Panel::Closed,
+            scroll: ScrollHandle::new(),
+            origin: Rc::default(),
+            note: cx
+                .new(|cx| TextareaState::new(window, cx).placeholder("Write or paste a thought…")),
+            name: cx.new(|cx| InputState::new(window, cx).placeholder("Space name")),
+            annotation: cx
+                .new(|cx| TextareaState::new(window, cx).placeholder("Why did you save this?")),
+            pending: Vec::new(),
+            saving_annotation: false,
+            creating: false,
+            timeline: None,
+            timeline_generation: 0,
+            status: None,
+        }
+    }
+
+    fn space(&self) -> &Space {
+        &self.spaces[self.active]
+    }
+
+    pub fn can_close(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.pending.is_empty() && !self.saving_annotation && !self.creating {
+            return true;
+        }
+        self.report(
+            false,
+            "Waiting for saves to finish. You can hide the window with Esc.",
+            cx,
+        );
+        false
+    }
+
+    fn report(&mut self, error: bool, message: impl Into<String>, cx: &mut Context<Self>) {
+        self.status = Some((error, message.into()));
+        cx.notify();
+    }
+
+    fn set_panel(&mut self, panel: Panel, window: &mut Window, cx: &mut Context<Self>) {
+        if let Panel::Card(id) = panel {
+            let Some(card) = self.space().cards.iter().find(|card| card.id == id) else {
+                return;
+            };
+            let annotation = card.annotation.clone();
+            self.annotation
+                .update(cx, |state, cx| state.set_value(annotation, window, cx));
+        }
+        self.panel = panel;
+        match panel {
+            Panel::Write => self.note.update(cx, |state, cx| state.focus(window, cx)),
+            Panel::Space => self.name.update(cx, |state, cx| state.focus(window, cx)),
+            _ => self.focus.focus(window, cx),
+        }
+        cx.notify();
+    }
+
+    fn switch(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        self.active = index;
+        self.scroll = ScrollHandle::new();
+        self.timeline = None;
+        self.timeline_generation += 1;
+        self.set_panel(Panel::Closed, window, cx);
+        if let Err(error) = self.store.select(self.space().id) {
+            self.report(true, format!("{error:#}"), cx);
+        }
+    }
+
+    fn load_timeline(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let space = self.space().id;
+        self.timeline_generation += 1;
+        let generation = self.timeline_generation;
+        let store = self.store.clone();
+        let task = cx.background_spawn(async move { store.timeline(space) });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |this, _, cx| {
+                if generation == this.timeline_generation {
+                    match result {
+                        Ok(events) => this.timeline = Some(events),
+                        Err(error) => this.report(true, format!("{error:#}"), cx),
+                    }
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.panel {
+            Panel::Closed => {}
+            Panel::Write => {
+                let text = self.note.read(cx).value();
+                if self.capture(
+                    self.active,
+                    Utc::now(),
+                    vec![Capture::Text(text.to_string())],
+                    None,
+                    window,
+                    cx,
+                ) {
+                    self.note
+                        .update(cx, |state, cx| state.set_value("", window, cx));
+                    self.set_panel(Panel::Closed, window, cx);
+                }
+            }
+            Panel::Space if !self.creating => {
+                let name = self.name.read(cx).value();
+                let name = name.trim().to_owned();
+                if name.is_empty() || name.chars().count() > 80 {
+                    self.report(true, "Use a space name of 1 to 80 characters.", cx);
+                    return;
+                }
+                self.creating = true;
+                let store = self.store.clone();
+                let task = cx.background_spawn(async move { store.create(name) });
+                cx.spawn_in(window, async move |this, cx| {
+                    let result = task.await;
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        this.creating = false;
+                        match result {
+                            Ok(space) => {
+                                this.spaces.push(space);
+                                this.name
+                                    .update(cx, |state, cx| state.set_value("", window, cx));
+                                if this.panel == Panel::Space {
+                                    this.switch(this.spaces.len() - 1, window, cx);
+                                }
+                            }
+                            Err(error) => this.report(true, format!("{error:#}"), cx),
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            Panel::Card(id) if !self.saving_annotation => {
+                let text = self.annotation.read(cx).value().to_string();
+                let space = self.space().id;
+                let store = self.store.clone();
+                self.saving_annotation = true;
+                let task = cx.background_spawn(async move {
+                    store.annotate(space, id, &text)?;
+                    anyhow::Ok(text)
+                });
+                cx.spawn_in(window, async move |this, cx| {
+                    let result = task.await;
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        this.saving_annotation = false;
+                        match result {
+                            Ok(text) => {
+                                if let Some(card) = this
+                                    .spaces
+                                    .iter_mut()
+                                    .find(|item| item.id == space)
+                                    .and_then(|item| {
+                                        item.cards.iter_mut().find(|card| card.id == id)
+                                    })
+                                {
+                                    card.annotation = text;
+                                }
+                                if this.space().id == space && this.timeline.is_some() {
+                                    this.load_timeline(window, cx);
+                                }
+                                this.report(false, "Annotation saved", cx);
+                            }
+                            Err(error) => this.report(true, format!("{error:#}"), cx),
+                        }
+                    });
+                })
+                .detach();
+            }
+            _ => {}
+        }
+    }
+
+    fn paste(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let task = cx.read_from_clipboard_async();
+        let space = self.active;
+        let at = Utc::now();
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok(Some(item)) => {
+                    let mut entries = Vec::new();
+                    let mut text = String::new();
+                    for entry in item.into_entries() {
+                        match entry {
+                            ClipboardEntry::String(value) => text.push_str(&value.text),
+                            ClipboardEntry::Image(image) => entries.push(Capture::Image(image)),
+                            ClipboardEntry::ExternalPaths(paths) => {
+                                entries.extend(paths.0.into_iter().map(Capture::File))
+                            }
+                        }
+                    }
+                    if !text.trim().is_empty() && entries.is_empty() {
+                        entries.push(Capture::Text(text));
+                    }
+                    this.capture(space, at, entries, None, window, cx);
+                }
+                Ok(None) => this.report(true, "The clipboard has no supported capture.", cx),
+                Err(error) => this.report(true, error.to_string(), cx),
+            });
+        })
+        .detach();
+    }
+
+    fn choose(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let paths = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Attach files".into()),
+        });
+        let space = self.active;
+        cx.spawn_in(window, async move |this, cx| {
+            let result = paths.await;
+            let _ = this.update_in(cx, |this, window, cx| match result {
+                Ok(Ok(Some(paths))) => {
+                    this.capture(
+                        space,
+                        Utc::now(),
+                        paths.into_iter().map(Capture::File).collect(),
+                        None,
+                        window,
+                        cx,
+                    );
+                }
+                Ok(Ok(None)) => {}
+                Ok(Err(error)) => this.report(true, format!("{error:#}"), cx),
+                Err(error) => this.report(true, error.to_string(), cx),
+            });
+        })
+        .detach();
+    }
+
+    fn next_slot(&self, index: usize) -> Point<Pixels> {
+        let space = &self.spaces[index];
+        let viewport = f32::from(self.scroll.bounds().size.width).max(460.);
+        let columns = (((viewport - MARGIN) / (WIDTH + MARGIN)) as usize).max(1);
+        let occupied: Vec<_> = space
+            .cards
+            .iter()
+            .map(|card| (card.x, card.y))
+            .chain(
+                self.pending
+                    .iter()
+                    .filter(|(owner, _, _)| *owner == space.id)
+                    .map(|(_, _, point)| (point.x.into(), point.y.into())),
+            )
+            .collect();
+        // Start at the bottom-most row. New items never jump back to an earlier row.
+        let row = occupied
+            .iter()
+            .map(|(_, y)| ((*y - MARGIN) / (HEIGHT + MARGIN)) as usize)
+            .max()
+            .unwrap_or(0);
+        for column in 0..columns {
+            let x = MARGIN + (WIDTH + MARGIN) * column as f32;
+            let y = MARGIN + (HEIGHT + MARGIN) * row as f32;
+            if !occupied.iter().any(|(other_x, other_y)| {
+                (x - other_x).abs() < WIDTH && (y - other_y).abs() < HEIGHT
+            }) {
+                return point(px(x), px(y));
+            }
+        }
+        point(
+            px(MARGIN),
+            px(MARGIN + (HEIGHT + MARGIN) * (row + 1) as f32),
+        )
+    }
+
+    fn capture(
+        &mut self,
+        index: usize,
+        at: Timestamp,
+        entries: Vec<Capture>,
+        dropped: Option<Point<Pixels>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if entries.is_empty()
+            || entries
+                .iter()
+                .all(|entry| matches!(entry, Capture::Text(text) if text.trim().is_empty()))
+        {
+            self.report(true, "There is nothing to capture.", cx);
+            return false;
+        }
+        if self.pending.len() + entries.len() > 64 {
+            self.report(
+                true,
+                "Capture queue is full. Wait for it to finish and try a smaller batch.",
+                cx,
+            );
+            return false;
+        }
+        let space = self.spaces[index].id;
+        let mut batch = Vec::with_capacity(entries.len());
+        for (offset, entry) in entries.into_iter().enumerate() {
+            let position = dropped
+                .filter(|_| offset == 0)
+                .unwrap_or_else(|| self.next_slot(index));
+            let id = Uuid::new_v4();
+            self.pending.push((space, id, position));
+            batch.push((id, position, entry));
+        }
+        if dropped.is_none()
+            && self.active == index
+            && self.timeline.is_none()
+            && let Some((_, position, _)) = batch.first()
+        {
+            let viewport = self.scroll.bounds().size;
+            let current = self.scroll.offset();
+            if viewport.width > px(0.) && viewport.height > px(0.) {
+                let reveal = |offset: Pixels, edge: Pixels, length: Pixels, viewport: Pixels| {
+                    let start = -edge;
+                    let end = (viewport - edge - length).clamp(start, px(0.));
+                    offset.clamp(start, end)
+                };
+                self.scroll.set_offset(point(
+                    reveal(current.x, position.x, px(WIDTH + MARGIN), viewport.width),
+                    reveal(current.y, position.y, px(HEIGHT + MARGIN), viewport.height),
+                ));
+            }
+        }
+        let single = batch.len() == 1;
+        let store = self.store.clone();
+        let (sender, receiver) = async_channel::bounded(batch.len());
+        cx.background_spawn(async move {
+            for (id, position, entry) in batch {
+                let result = (|| {
+                    let content = match entry {
+                        Capture::Text(text) => Content::text(text),
+                        Capture::File(path) => store.copy_file(id, &path)?,
+                        Capture::Image(image) => store.import(
+                            id,
+                            format!("Clipboard.{}", image.format.extension()),
+                            image.format.mime_type().into(),
+                            &mut &image.bytes[..],
+                        )?,
+                    };
+                    let card = Card {
+                        id,
+                        captured_at: at,
+                        content,
+                        annotation: String::new(),
+                        x: position.x.into(),
+                        y: position.y.into(),
+                    };
+                    store.save(space, &card)?;
+                    anyhow::Ok(card)
+                })();
+                if sender.send((id, result)).await.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        cx.spawn_in(window, async move |this, cx| {
+            let mut failures = Vec::new();
+            let mut saved = 0;
+            while let Ok((id, result)) = receiver.recv().await {
+                let _ = this.update_in(cx, |this, window, cx| {
+                    this.pending.retain(|(_, pending, _)| *pending != id);
+                    match result {
+                        Ok(card) => {
+                            saved += 1;
+                            this.spaces[index].cards.push(card);
+                            if this.active == index && single && this.panel == Panel::Closed {
+                                this.set_panel(Panel::Card(id), window, cx);
+                            }
+                        }
+                        Err(error) => failures.push(format!("{error:#}")),
+                    }
+                    cx.notify();
+                });
+            }
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.active == index && this.timeline.is_some() {
+                    this.load_timeline(window, cx);
+                }
+                if failures.is_empty() {
+                    this.report(false, format!("{saved} saved"), cx);
+                } else {
+                    this.report(
+                        true,
+                        format!(
+                            "{saved} saved · {} failed · {}",
+                            failures.len(),
+                            failures.join(" · ")
+                        ),
+                        cx,
+                    );
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+        true
+    }
+
+    fn drop_point(&self, window: &Window) -> Point<Pixels> {
+        let position = window.mouse_position() - self.origin.get();
+        point(
+            px((f32::from(position.x) - 20.).clamp(0., 250_000.)),
+            px((f32::from(position.y) - 20.).clamp(0., 250_000.)),
+        )
+    }
+
+    fn open(&mut self, id: Uuid, cx: &mut Context<Self>) {
+        let Some(card) = self.space().cards.iter().find(|card| card.id == id) else {
+            return;
+        };
+        match &card.content {
+            Content::Text { text } => {
+                cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                self.report(false, "Copied to clipboard", cx);
+            }
+            Content::Link { url } => cx.open_url(url),
+            Content::File { key, .. } => {
+                if let Err(error) = self
+                    .store
+                    .path(key)
+                    .and_then(|path| Ok(open::that_detached(path)?))
+                {
+                    self.report(true, format!("{error:#}"), cx);
+                }
+            }
+        }
+    }
+
+    fn board(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let origin = self.origin.clone();
+        let space = self.space();
+        let waiting = self.pending.iter().filter(|(id, _, _)| *id == space.id);
+        let width = space
+            .cards
+            .iter()
+            .map(|card| card.x + WIDTH + MARGIN)
+            .chain(
+                waiting
+                    .clone()
+                    .map(|(_, _, point)| f32::from(point.x) + WIDTH + MARGIN),
+            )
+            .fold(0., f32::max);
+        let height = space
+            .cards
+            .iter()
+            .map(|card| card.y + HEIGHT + MARGIN)
+            .chain(
+                waiting
+                    .clone()
+                    .map(|(_, _, point)| f32::from(point.y) + HEIGHT + MARGIN),
+            )
+            .fold(0., f32::max);
+        let canvas_width = f32::from(self.scroll.bounds().size.width);
+        let canvas_height = f32::from(self.scroll.bounds().size.height);
+
+        div()
+            .relative()
+            .min_w_0()
+            .min_h_0()
+            .flex_1()
+            .overflow_hidden()
+            .bg(rgb(BOARD))
+            .child(
+                canvas(
+                    |_, _, _| {},
+                    |bounds, _, window, _| {
+                        let columns = (f32::from(bounds.size.width) / 22.) as usize;
+                        let rows = (f32::from(bounds.size.height) / 22.) as usize;
+                        for x in 0..columns {
+                            for y in 0..rows {
+                                let at = bounds.origin
+                                    + point(px(10. + x as f32 * 22.), px(10. + y as f32 * 22.));
+                                window.paint_quad(fill(
+                                    Bounds::new(at, size(px(1.3), px(1.3))),
+                                    rgb(0x3b4844),
+                                ));
+                            }
+                        }
+                    },
+                )
+                .absolute()
+                .size_full(),
+            )
+            .child(
+                div()
+                    .id("board")
+                    .size_full()
+                    .overflow_scroll()
+                    .track_scroll(&self.scroll)
+                    .focusable()
+                    .track_focus(&self.focus)
+                    .key_context("ScrapdeckCanvas")
+                    .on_action(
+                        cx.listener(|this, _: &CaptureClipboard, window, cx| {
+                            this.paste(window, cx)
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, window, cx| this.focus.focus(window, cx)),
+                    )
+                    .drag_over::<ExternalPaths>(|style, _, _, _| style.bg(rgba(0xc8dcab19)))
+                    .on_drop(cx.listener(|this, files: &ExternalPaths, window, cx| {
+                        this.capture(
+                            this.active,
+                            Utc::now(),
+                            files.0.iter().cloned().map(Capture::File).collect(),
+                            Some(this.drop_point(window)),
+                            window,
+                            cx,
+                        );
+                    }))
+                    .on_drop(cx.listener(|this, moving: &MoveCard, window, cx| {
+                        let point = this.drop_point(window);
+                        let x = f32::from(point.x);
+                        let y = f32::from(point.y);
+                        let space = this.space().id;
+                        match this.store.move_card(space, moving.0, x, y) {
+                            Ok(()) => {
+                                let index = this.active;
+                                if let Some(card) = this.spaces[index]
+                                    .cards
+                                    .iter_mut()
+                                    .find(|card| card.id == moving.0)
+                                {
+                                    card.x = x;
+                                    card.y = y;
+                                }
+                                cx.notify();
+                            }
+                            Err(error) => this.report(true, format!("{error:#}"), cx),
+                        }
+                    }))
+                    .child(
+                        div()
+                            .relative()
+                            .w(px(width.max(canvas_width)))
+                            .h(px(height.max(canvas_height)))
+                            .min_h_full()
+                            .min_w_full()
+                            .flex_shrink_0()
+                            .child(
+                                canvas(
+                                    move |bounds, _, _| origin.set(bounds.origin),
+                                    |_, _, _, _| {},
+                                )
+                                .absolute()
+                                .size_full(),
+                            )
+                            .when(
+                                space.cards.is_empty() && waiting.clone().count() == 0,
+                                |scene| {
+                                    scene.child(
+                                        div()
+                                            .absolute()
+                                            .top(px(46.))
+                                            .left(px(28.))
+                                            .text_color(rgb(MUTED))
+                                            .text_sm()
+                                            .child("Paste or drop something here."),
+                                    )
+                                },
+                            )
+                            .children(space.cards.iter().map(|card| self.tile(card, cx)))
+                            .children(waiting.map(|(owner, id, position)| {
+                                div()
+                                    .id(SharedString::from(format!("{owner}-{id}")))
+                                    .absolute()
+                                    .top(position.y)
+                                    .left(position.x)
+                                    .w(px(WIDTH))
+                                    .h(px(HEIGHT))
+                                    .rounded_lg()
+                                    .border_1()
+                                    .border_color(rgb(LINE))
+                                    .bg(rgb(TILE))
+                                    .p_3()
+                                    .text_sm()
+                                    .text_color(rgb(MUTED))
+                                    .child("Saving…")
+                            })),
+                    ),
+            )
+    }
+
+    fn tile(&self, card: &Card, cx: &mut Context<Self>) -> Stateful<Div> {
+        let id = card.id;
+        let selected = self.panel == Panel::Card(id);
+        let preview = matches!(card.content, Content::File { preview: true, .. })
+            .then(|| self.store.preview_path(id));
+        div()
+            .id(SharedString::from(id.to_string()))
+            .absolute()
+            .top(px(card.y))
+            .left(px(card.x))
+            .w(px(WIDTH))
+            .h(px(HEIGHT))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .rounded_lg()
+            .border_1()
+            .border_color(rgb(if selected { ACCENT } else { LINE }))
+            .bg(rgb(TILE))
+            .p_3()
+            .overflow_hidden()
+            .cursor_pointer()
+            .hover(|style| style.border_color(rgb(MUTED)))
+            .on_click(
+                cx.listener(move |this, _, window, cx| this.set_panel(Panel::Card(id), window, cx)),
+            )
+            .on_drag(MoveCard(id), |_, _, _, cx| cx.new(|_| DragPreview))
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .text_xs()
+                    .text_color(rgb(MUTED))
+                    .child(div().text_color(rgb(ACCENT)).child(card.content.kind()))
+                    .child(
+                        card.captured_at
+                            .with_timezone(&Local)
+                            .format("%H:%M")
+                            .to_string(),
+                    ),
+            )
+            .when_some(preview, |tile, path| {
+                tile.child(
+                    img(path)
+                        .w_full()
+                        .h(px(77.))
+                        .rounded_sm()
+                        .object_fit(ObjectFit::Contain),
+                )
+            })
+            .child(
+                div()
+                    .text_sm()
+                    .overflow_hidden()
+                    .child(excerpt(card.content.label(), 160)),
+            )
+            .when(!card.annotation.is_empty(), |tile| {
+                tile.child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(MUTED))
+                        .overflow_hidden()
+                        .child(excerpt(&card.annotation, 75)),
+                )
+            })
+    }
+
+    fn timeline(&self, events: &[Event], cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .id("timeline-feed")
+            .min_w_0()
+            .flex_1()
+            .overflow_y_scroll()
+            .p_6()
+            .child(
+                div()
+                    .text_lg()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child("Timeline"),
+            )
+            .when(events.is_empty(), |list| {
+                list.child(
+                    div()
+                        .mt_3()
+                        .text_color(rgb(MUTED))
+                        .child("Captures and annotations will appear here."),
+                )
+            })
+            .children(events.iter().enumerate().map(|(index, event)| {
+                let id = event.card;
+                let label = self
+                    .space()
+                    .cards
+                    .iter()
+                    .find(|card| card.id == id)
+                    .map(|card| excerpt(card.content.label(), 100))
+                    .unwrap_or_default();
+                div()
+                    .id(("event", index))
+                    .mt_3()
+                    .p_3()
+                    .bg(rgb(TILE))
+                    .rounded_md()
+                    .cursor_pointer()
+                    .hover(|row| row.bg(rgb(LINE)))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.set_panel(Panel::Card(id), window, cx)
+                    }))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(ACCENT))
+                            .child(format_timestamp(event.at)),
+                    )
+                    .child(div().text_sm().child(excerpt(&event.description, 180)))
+                    .child(div().text_xs().text_color(rgb(MUTED)).child(label))
+            }))
+    }
+
+    fn panel(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let title = match self.panel {
+            Panel::Closed => "",
+            Panel::Write => "New text",
+            Panel::Space => "New space",
+            Panel::Card(_) => "Capture",
+        };
+        let mut section = div()
+            .id("inspector")
+            .w(px(290.))
+            .flex_shrink_0()
+            .min_h_0()
+            .overflow_y_scroll()
+            .border_l_1()
+            .border_color(rgb(LINE))
+            .bg(rgb(PANEL))
+            .p_4()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .mb_4()
+                    .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
+                    .child(button("close-panel", "Close", false).on_click(cx.listener(
+                        |this, _, window, cx| {
+                            this.set_panel(Panel::Closed, window, cx);
+                        },
+                    ))),
+            );
+        match self.panel {
+            Panel::Closed => {}
+            Panel::Write => {
+                section = section.child(Textarea::new(&self.note).h(px(172.))).child(
+                    button("save-text", "Save capture", true)
+                        .mt_3()
+                        .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
+                );
+            }
+            Panel::Space => {
+                section = section.child(Input::new(&self.name)).child(
+                    button(
+                        "create-space",
+                        if self.creating {
+                            "Creating…"
+                        } else {
+                            "Create space"
+                        },
+                        true,
+                    )
+                    .mt_3()
+                    .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
+                );
+            }
+            Panel::Card(id) => {
+                if let Some(card) = self.space().cards.iter().find(|card| card.id == id) {
+                    let action = match card.content {
+                        Content::Text { .. } => "Copy text",
+                        Content::Link { .. } => "Open link",
+                        Content::File { .. } => "Open attachment",
+                    };
+                    section = section
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(MUTED))
+                                .child(format_timestamp(card.captured_at)),
+                        )
+                        .child(
+                            div()
+                                .id("card-content")
+                                .max_h(px(210.))
+                                .overflow_y_scroll()
+                                .mt_2()
+                                .text_sm()
+                                .child(excerpt(card.content.label(), 6000)),
+                        )
+                        .child(
+                            button("open-card", action, false)
+                                .mt_2()
+                                .on_click(cx.listener(move |this, _, _, cx| this.open(id, cx))),
+                        )
+                        .child(
+                            div()
+                                .mt_5()
+                                .mb_2()
+                                .text_sm()
+                                .font_weight(FontWeight::MEDIUM)
+                                .child("Annotation"),
+                        )
+                        .child(Textarea::new(&self.annotation).h(px(108.)))
+                        .child(
+                            button(
+                                "save-annotation",
+                                if self.saving_annotation {
+                                    "Saving…"
+                                } else {
+                                    "Save annotation"
+                                },
+                                true,
+                            )
+                            .mt_3()
+                            .on_click(cx.listener(|this, _, window, cx| this.submit(window, cx))),
+                        );
+                }
+            }
+        }
+        section
+    }
+}
+
+impl Render for Workspace {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let count = self.space().cards.len();
+        let active = self.active;
+        let timeline = self.timeline.is_some();
+        div()
+            .key_context("Scrapdeck")
+            .size_full()
+            .flex()
+            .bg(rgb(BOARD))
+            .text_color(rgb(TEXT))
+            .on_action(cx.listener(|this, _: &CaptureClipboard, window, cx| this.paste(window, cx)))
+            .on_action(
+                cx.listener(|this, _: &Compose, window, cx| {
+                    this.set_panel(Panel::Write, window, cx)
+                }),
+            )
+            .on_action(cx.listener(|this, _: &Submit, window, cx| this.submit(window, cx)))
+            .on_action(cx.listener(|this, _: &Dismiss, window, cx| {
+                if this.panel != Panel::Closed {
+                    this.set_panel(Panel::Closed, window, cx);
+                } else if !crate::sway("move scratchpad") {
+                    window.minimize_window();
+                }
+            }))
+            .child(
+                div()
+                    .w(px(180.))
+                    .min_h_0()
+                    .flex_shrink_0()
+                    .bg(rgb(SIDEBAR))
+                    .border_r_1()
+                    .border_color(rgb(LINE))
+                    .flex()
+                    .flex_col()
+                    .p_3()
+                    .gap_3()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .px_2()
+                            .py_2()
+                            .child(div().size(px(9.)).rounded_full().bg(rgb(ACCENT)))
+                            .child(
+                                div()
+                                    .text_lg()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("Scrapdeck"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .px_2()
+                            .text_sm()
+                            .text_color(rgb(MUTED))
+                            .child("Spaces")
+                            .child(button("new-space", "+", false).on_click(cx.listener(
+                                |this, _, window, cx| {
+                                    this.set_panel(Panel::Space, window, cx);
+                                },
+                            ))),
+                    )
+                    .child(
+                        div()
+                            .id("spaces")
+                            .overflow_y_scroll()
+                            .flex_1()
+                            .min_h_0()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .children(self.spaces.iter().enumerate().map(|(index, space)| {
+                                button(("space", index), excerpt(&space.name, 20), active == index)
+                                    .w_full()
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.switch(index, window, cx)
+                                    }))
+                            })),
+                    ),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .flex()
+                            .h(px(68.))
+                            .flex_shrink_0()
+                            .items_center()
+                            .justify_between()
+                            .px_5()
+                            .border_b_1()
+                            .border_color(rgb(LINE))
+                            .bg(rgb(PANEL))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .text_lg()
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(excerpt(&self.space().name, 27)),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap_2()
+                                    .flex_shrink_0()
+                                    .child(
+                                        button(
+                                            "timeline",
+                                            if timeline { "Canvas" } else { "Timeline" },
+                                            false,
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, window, cx| {
+                                                if this.timeline.is_some() {
+                                                    this.timeline.take();
+                                                    this.timeline_generation += 1;
+                                                    this.focus.focus(window, cx);
+                                                    cx.notify();
+                                                } else {
+                                                    this.timeline = Some(Vec::new());
+                                                    this.load_timeline(window, cx);
+                                                }
+                                            }),
+                                        ),
+                                    )
+                                    .child(button("attach", "Attach", false).on_click(
+                                        cx.listener(|this, _, window, cx| this.choose(window, cx)),
+                                    ))
+                                    .child(button("paste", "Paste", false).on_click(
+                                        cx.listener(|this, _, window, cx| this.paste(window, cx)),
+                                    ))
+                                    .child(button("compose", "New text", true).on_click(
+                                        cx.listener(|this, _, window, cx| {
+                                            this.set_panel(Panel::Write, window, cx)
+                                        }),
+                                    )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .min_h_0()
+                            .min_w_0()
+                            .flex_1()
+                            .child(match &self.timeline {
+                                Some(events) => self.timeline(events, cx).into_any_element(),
+                                None => self.board(cx).into_any_element(),
+                            })
+                            .when(self.panel != Panel::Closed, |body| {
+                                body.child(self.panel(cx))
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .h(px(32.))
+                            .flex_shrink_0()
+                            .px_4()
+                            .bg(rgb(PANEL))
+                            .border_t_1()
+                            .border_color(rgb(LINE))
+                            .text_xs()
+                            .text_color(rgb(MUTED))
+                            .child(
+                                div().overflow_hidden().child(match &self.status {
+                                    Some((bad, message)) => div()
+                                        .text_color(rgb(if *bad { ERROR } else { MUTED }))
+                                        .child(message.clone()),
+                                    None => div().child(if cfg!(target_os = "macos") {
+                                        "⌘V to paste"
+                                    } else {
+                                        "Ctrl+V to paste"
+                                    }),
+                                }),
+                            )
+                            .child(div().flex_shrink_0().pl_3().child(
+                                if self.pending.is_empty() {
+                                    format!(
+                                        "{count} {}",
+                                        if count == 1 { "capture" } else { "captures" }
+                                    )
+                                } else {
+                                    format!("Saving {}", self.pending.len())
+                                },
+                            )),
+                    ),
+            )
+    }
+}
+
+fn button(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    primary: bool,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .cursor_pointer()
+        .rounded_md()
+        .px_3()
+        .py_1p5()
+        .text_sm()
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(rgb(if primary { SIDEBAR } else { TEXT }))
+        .bg(rgb(if primary { ACCENT } else { TILE }))
+        .hover(move |style| style.bg(rgb(if primary { 0xd8e8c3 } else { LINE })))
+        .child(label.into())
+}
+
+fn excerpt(text: &str, limit: usize) -> String {
+    let mut characters = text.chars();
+    let mut result: String = characters.by_ref().take(limit).collect();
+    if characters.next().is_some() {
+        result.push('…');
+    }
+    result
+}
+
+fn format_timestamp(time: Timestamp) -> String {
+    time.with_timezone(&Local)
+        .format("%d %b %Y · %H:%M:%S %:z")
+        .to_string()
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::{Capture, Content, Panel, Store, Workspace, bind_keys};
+    use chrono::Utc;
+    use gpui::{AppContext, QuitMode, WindowOptions};
+    use std::{cell::RefCell, rc::Rc, time::Duration};
+
+    #[test]
+    fn capture_and_annotate_through_the_headless_window() -> anyhow::Result<()> {
+        let root = tempfile::tempdir()?;
+        let store = Store::open(root.path().into())?;
+        let space = store.create("Inbox".into())?;
+        let space_id = space.id;
+        let source = root.path().join("Example file.txt");
+        std::fs::write(&source, b"source bytes")?;
+        let outcome = Rc::new(RefCell::new(None));
+        let result_slot = outcome.clone();
+
+        gpui_platform::headless()
+            .with_quit_mode(QuitMode::Explicit)
+            .run(move |cx| {
+                gpui_component::init(cx);
+                bind_keys(cx);
+                let window = cx
+                    .open_window(WindowOptions::default(), |window, cx| {
+                        cx.new(|cx| Workspace::new(store.clone(), vec![space], 0, window, cx))
+                    })
+                    .unwrap();
+                cx.spawn(async move |cx| {
+                    let result = async {
+                        window.update(cx, |view, window, cx| {
+                            view.capture(
+                                0,
+                                Utc::now(),
+                                vec![Capture::File(source.clone())],
+                                None,
+                                window,
+                                cx,
+                            );
+                        })?;
+                        for _ in 0..100 {
+                            if window.update(cx, |view, _, _| view.pending.is_empty())? {
+                                break;
+                            }
+                            cx.background_executor()
+                                .timer(Duration::from_millis(10))
+                                .await;
+                        }
+                        let card = store.load()?[0]
+                            .cards
+                            .first()
+                            .cloned()
+                            .ok_or_else(|| anyhow::anyhow!("Capture did not complete"))?;
+                        let Content::File { key, .. } = card.content else {
+                            anyhow::bail!("Expected an attachment");
+                        };
+                        std::fs::remove_file(source)?;
+                        anyhow::ensure!(std::fs::read(store.path(&key)?)? == b"source bytes");
+
+                        window.update(cx, |view, window, cx| {
+                            anyhow::ensure!(view.panel == Panel::Card(card.id));
+                            view.annotation.update(cx, |annotation, cx| {
+                                annotation.set_value("Why this mattered", window, cx);
+                            });
+                            view.submit(window, cx);
+                            anyhow::Ok(())
+                        })??;
+                        for _ in 0..100 {
+                            if !window.update(cx, |view, _, _| view.saving_annotation)? {
+                                break;
+                            }
+                            cx.background_executor()
+                                .timer(Duration::from_millis(10))
+                                .await;
+                        }
+                        anyhow::ensure!(
+                            store.timeline(space_id)?[0].description == "Why this mattered"
+                        );
+                        anyhow::Ok(())
+                    }
+                    .await;
+                    result_slot.replace(Some(result));
+                    cx.update(|cx| cx.quit());
+                })
+                .detach();
+            });
+        outcome
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("Window exited before completing the test"))?
+    }
+}

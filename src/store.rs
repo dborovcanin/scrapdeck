@@ -1,0 +1,516 @@
+use anyhow::{Context, Result, bail};
+use chrono::{DateTime, Utc};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::{self, File},
+    io::{self, Read},
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
+};
+use uuid::Uuid;
+
+pub type Timestamp = DateTime<Utc>;
+
+#[derive(Clone)]
+pub struct Space {
+    pub id: Uuid,
+    pub name: String,
+    pub cards: Vec<Card>,
+}
+
+#[derive(Clone)]
+pub struct Card {
+    pub id: Uuid,
+    pub captured_at: Timestamp,
+    pub content: Content,
+    pub annotation: String,
+    pub x: f32,
+    pub y: f32,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Content {
+    Text {
+        text: String,
+    },
+    Link {
+        url: String,
+    },
+    File {
+        name: String,
+        mime: String,
+        bytes: u64,
+        key: String,
+        #[serde(default)]
+        preview: bool,
+    },
+}
+
+impl Content {
+    pub fn text(text: String) -> Self {
+        let trimmed = text.trim();
+        if (trimmed.starts_with("https://") || trimmed.starts_with("http://"))
+            && !trimmed.chars().any(char::is_whitespace)
+        {
+            Self::Link {
+                url: trimmed.to_owned(),
+            }
+        } else {
+            Self::Text { text }
+        }
+    }
+
+    pub fn label(&self) -> &str {
+        match self {
+            Self::Text { text } => text,
+            Self::Link { url } => url,
+            Self::File { name, .. } => name,
+        }
+    }
+
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Text { .. } => "Text",
+            Self::Link { .. } => "Link",
+            Self::File { mime, .. } if mime.starts_with("image/") => "Image",
+            Self::File { mime, .. } if mime.starts_with("audio/") => "Audio",
+            Self::File { mime, .. } if mime.starts_with("video/") => "Video",
+            Self::File { .. } => "File",
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct Event {
+    pub card: Uuid,
+    pub at: Timestamp,
+    pub description: String,
+}
+
+#[derive(Clone)]
+pub struct Store {
+    pub root: PathBuf,
+    db: Arc<Mutex<Connection>>,
+}
+
+impl Store {
+    pub fn open(root: PathBuf) -> Result<Self> {
+        fs::create_dir_all(root.join("attachments"))?;
+        fs::create_dir_all(root.join("staging"))?;
+        fs::create_dir_all(root.join("previews"))?;
+        let db = Connection::open(root.join("scrapdeck.sqlite3"))?;
+        db.pragma_update(None, "journal_mode", "WAL")?;
+        db.pragma_update(None, "synchronous", "FULL")?;
+        db.pragma_update(None, "foreign_keys", "ON")?;
+        let version: u32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        match version {
+            0 => db.execute_batch(
+                "BEGIN IMMEDIATE;
+                CREATE TABLE spaces (id TEXT PRIMARY KEY, name TEXT NOT NULL);
+                CREATE TABLE cards (
+                    id TEXT PRIMARY KEY,
+                    space TEXT NOT NULL REFERENCES spaces(id),
+                    captured_at TEXT NOT NULL,
+                    content TEXT NOT NULL,
+                    attachment TEXT,
+                    annotation TEXT NOT NULL DEFAULT '',
+                    x REAL NOT NULL,
+                    y REAL NOT NULL
+                );
+                CREATE INDEX cards_by_space ON cards(space);
+                CREATE INDEX cards_by_attachment ON cards(attachment) WHERE attachment IS NOT NULL;
+                CREATE TABLE events (
+                    seq INTEGER PRIMARY KEY,
+                    space TEXT NOT NULL REFERENCES spaces(id),
+                    card TEXT NOT NULL REFERENCES cards(id),
+                    occurred_at TEXT NOT NULL,
+                    description TEXT NOT NULL
+                );
+                CREATE INDEX events_by_space_time ON events(space, occurred_at, seq);
+                CREATE TABLE preferences (name TEXT PRIMARY KEY, value TEXT NOT NULL);
+                PRAGMA user_version = 1;
+                COMMIT;",
+            )?,
+            1 => {}
+            _ => bail!("This library was created by a newer Scrapdeck version."),
+        }
+        Ok(Self {
+            root,
+            db: Arc::new(Mutex::new(db)),
+        })
+    }
+
+    pub fn recover(&self) -> Result<()> {
+        // Startup owns the library lock, so no incoming import can be in staging.
+        for entry in fs::read_dir(self.root.join("staging"))? {
+            let entry = entry?;
+            if entry.file_type()?.is_file()
+                && entry.file_name().to_string_lossy().starts_with("import-")
+            {
+                fs::remove_file(entry.path())?;
+            }
+        }
+        let db = self.db.lock().unwrap();
+        let mut referenced = db.prepare("SELECT 1 FROM cards WHERE attachment = ?1")?;
+        for entry in fs::read_dir(self.root.join("attachments"))? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if entry.file_type()?.is_file()
+                && entry
+                    .path()
+                    .file_stem()
+                    .and_then(|stem| stem.to_str())
+                    .is_some_and(|stem| Uuid::parse_str(stem).is_ok())
+                && !referenced.exists([name.to_string_lossy().as_ref()])?
+            {
+                fs::remove_file(entry.path())?;
+            }
+        }
+        let mut card =
+            db.prepare("SELECT 1 FROM cards WHERE id = ?1 AND attachment IS NOT NULL")?;
+        for entry in fs::read_dir(self.root.join("previews"))? {
+            let entry = entry?;
+            let path = entry.path();
+            if entry.file_type()?.is_file()
+                && path.extension().is_some_and(|extension| extension == "png")
+                && let Some(id) = path.file_stem().and_then(|stem| stem.to_str())
+                && Uuid::parse_str(id).is_ok()
+                && !card.exists([id])?
+            {
+                fs::remove_file(path)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn load(&self) -> Result<Vec<Space>> {
+        let db = self.db.lock().unwrap();
+        let mut spaces_query = db.prepare("SELECT id, name FROM spaces ORDER BY rowid")?;
+        let mut cards_query = db.prepare(
+            "SELECT id, captured_at, content, annotation, x, y FROM cards WHERE space = ?1 ORDER BY rowid",
+        )?;
+        let mut result = Vec::new();
+        for space in
+            spaces_query.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get(1)?)))?
+        {
+            let (id, name) = space?;
+            let mut cards = Vec::new();
+            let mut rows = cards_query.query([&id])?;
+            while let Some(row) = rows.next()? {
+                cards.push(Card {
+                    id: Uuid::parse_str(row.get_ref(0)?.as_str()?)?,
+                    captured_at: row.get_ref(1)?.as_str()?.parse()?,
+                    content: serde_json::from_str(row.get_ref(2)?.as_str()?)?,
+                    annotation: row.get(3)?,
+                    x: row.get(4)?,
+                    y: row.get(5)?,
+                });
+            }
+            result.push(Space {
+                id: Uuid::parse_str(&id)?,
+                name,
+                cards,
+            });
+        }
+        Ok(result)
+    }
+
+    pub fn create(&self, name: String) -> Result<Space> {
+        let id = Uuid::new_v4();
+        self.db.lock().unwrap().execute(
+            "INSERT INTO spaces (id, name) VALUES (?1, ?2)",
+            params![id.to_string(), name],
+        )?;
+        Ok(Space {
+            id,
+            name,
+            cards: Vec::new(),
+        })
+    }
+
+    pub fn active(&self) -> Result<Option<Uuid>> {
+        let id: Option<String> = self
+            .db
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT value FROM preferences WHERE name = 'active_space'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(id.map(|id| Uuid::parse_str(&id)).transpose()?)
+    }
+
+    pub fn select(&self, id: Uuid) -> Result<()> {
+        self.db.lock().unwrap().execute(
+            "INSERT INTO preferences VALUES ('active_space', ?1)
+             ON CONFLICT(name) DO UPDATE SET value = excluded.value",
+            [id.to_string()],
+        )?;
+        Ok(())
+    }
+
+    pub fn save(&self, space: Uuid, card: &Card) -> Result<()> {
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction()?;
+        let key = match &card.content {
+            Content::File { key, .. } => Some(key),
+            _ => None,
+        };
+        tx.execute(
+            "INSERT INTO cards (id, space, captured_at, content, attachment, x, y)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                card.id.to_string(),
+                space.to_string(),
+                stamp(card.captured_at),
+                serde_json::to_string(&card.content)?,
+                key,
+                card.x,
+                card.y
+            ],
+        )?;
+        event(&tx, space, card.id, card.captured_at, "Captured")?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn annotate(&self, space: Uuid, id: Uuid, text: &str) -> Result<()> {
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction()?;
+        if tx.execute(
+            "UPDATE cards SET annotation = ?1 WHERE id = ?2 AND space = ?3 AND annotation <> ?1",
+            params![text, id.to_string(), space.to_string()],
+        )? > 0
+        {
+            event(
+                &tx,
+                space,
+                id,
+                Utc::now(),
+                if text.is_empty() {
+                    "Cleared annotation"
+                } else {
+                    text
+                },
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn move_card(&self, space: Uuid, id: Uuid, x: f32, y: f32) -> Result<()> {
+        self.db.lock().unwrap().execute(
+            "UPDATE cards SET x = ?1, y = ?2 WHERE id = ?3 AND space = ?4",
+            params![x, y, id.to_string(), space.to_string()],
+        )?;
+        Ok(())
+    }
+
+    pub fn timeline(&self, space: Uuid) -> Result<Vec<Event>> {
+        let db = self.db.lock().unwrap();
+        let mut statement = db.prepare(
+            "SELECT card, occurred_at, description FROM events WHERE space = ?1
+             ORDER BY occurred_at DESC, seq DESC",
+        )?;
+        let mut rows = statement.query([space.to_string()])?;
+        let mut result = Vec::new();
+        while let Some(row) = rows.next()? {
+            result.push(Event {
+                card: Uuid::parse_str(row.get_ref(0)?.as_str()?)?,
+                at: row.get_ref(1)?.as_str()?.parse()?,
+                description: row.get(2)?,
+            });
+        }
+        Ok(result)
+    }
+
+    pub fn path(&self, key: &str) -> Result<PathBuf> {
+        let path = Path::new(key);
+        if path.file_name().and_then(|name| name.to_str()) != Some(key)
+            || !path
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .is_some_and(|stem| Uuid::parse_str(stem).is_ok())
+        {
+            bail!("Invalid attachment key");
+        }
+        Ok(self.root.join("attachments").join(key))
+    }
+
+    pub fn preview_path(&self, id: Uuid) -> PathBuf {
+        self.root.join("previews").join(format!("{id}.png"))
+    }
+
+    pub fn copy_file(&self, id: Uuid, source: &Path) -> Result<Content> {
+        if !source.metadata()?.is_file() {
+            bail!("Choose a regular file.");
+        }
+        let name = source
+            .file_name()
+            .context("Missing filename")?
+            .to_string_lossy()
+            .into_owned();
+        let mime = mime_guess::from_path(source)
+            .first_or_octet_stream()
+            .to_string();
+        self.import(id, name, mime, &mut File::open(source)?)
+    }
+
+    pub fn import(
+        &self,
+        id: Uuid,
+        name: String,
+        mime: String,
+        source: &mut impl Read,
+    ) -> Result<Content> {
+        let extension = Path::new(&name)
+            .extension()
+            .and_then(|value| value.to_str())
+            .filter(|value| {
+                value.len() <= 16 && value.bytes().all(|byte| byte.is_ascii_alphanumeric())
+            });
+        let key = match extension {
+            Some(extension) => format!("{id}.{}", extension.to_ascii_lowercase()),
+            None => id.to_string(),
+        };
+        let mut staging = tempfile::Builder::new()
+            .prefix("import-")
+            .tempfile_in(self.root.join("staging"))?;
+        let bytes = io::copy(source, &mut staging)?;
+        staging.as_file().sync_all()?;
+        let final_path = self.path(&key)?;
+        staging.persist_noclobber(&final_path)?;
+        #[cfg(unix)]
+        File::open(self.root.join("attachments"))?.sync_all()?;
+        let preview = bytes <= 16 * 1024 * 1024
+            && matches!(mime.as_str(), "image/png" | "image/jpeg" | "image/webp")
+            && self.create_preview(id, &final_path).is_ok();
+        Ok(Content::File {
+            name,
+            mime,
+            bytes,
+            key,
+            preview,
+        })
+    }
+
+    fn create_preview(&self, id: Uuid, path: &Path) -> Result<()> {
+        let mut reader = image::ImageReader::open(path)?.with_guessed_format()?;
+        let mut limits = image::Limits::default();
+        limits.max_image_width = Some(4_096);
+        limits.max_image_height = Some(4_096);
+        limits.max_alloc = Some(80 * 1024 * 1024);
+        reader.limits(limits);
+        let thumbnail = reader.decode()?.thumbnail(384, 240);
+        let mut staging = tempfile::Builder::new()
+            .prefix("import-")
+            .tempfile_in(self.root.join("staging"))?;
+        thumbnail.write_to(&mut staging, image::ImageFormat::Png)?;
+        staging.persist_noclobber(self.preview_path(id))?;
+        Ok(())
+    }
+}
+
+fn stamp(time: Timestamp) -> String {
+    time.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
+}
+
+fn event(db: &Connection, space: Uuid, id: Uuid, time: Timestamp, description: &str) -> Result<()> {
+    db.execute(
+        "INSERT INTO events (space, card, occurred_at, description) VALUES (?1, ?2, ?3, ?4)",
+        params![space.to_string(), id.to_string(), stamp(time), description],
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn creates_small_previews_and_preserves_originals() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let store = Store::open(temp.path().into())?;
+        let id = Uuid::new_v4();
+        let mut original = Cursor::new(Vec::new());
+        image::DynamicImage::new_rgb8(900, 600).write_to(&mut original, image::ImageFormat::Png)?;
+        original.set_position(0);
+        let content = store.import(
+            id,
+            "Screenshot.png".into(),
+            "image/png".into(),
+            &mut original,
+        )?;
+        let Content::File { key, preview, .. } = content else {
+            unreachable!()
+        };
+        assert!(preview);
+        let (width, height) = image::image_dimensions(store.preview_path(id))?;
+        assert!(width <= 384 && height <= 240);
+        assert_eq!(fs::read(store.path(&key)?)?, original.into_inner());
+
+        let invalid = Uuid::new_v4();
+        let content = store.import(
+            invalid,
+            "Broken.png".into(),
+            "image/png".into(),
+            &mut &b"corrupt image"[..],
+        )?;
+        assert!(matches!(content, Content::File { preview: false, .. }));
+        assert!(!store.preview_path(invalid).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn restores_committed_data_and_cleans_interrupted_imports() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let store = Store::open(temp.path().into())?;
+        let space = store.create("Inbox".into())?;
+        let id = Uuid::new_v4();
+        let content = store.import(
+            id,
+            "movie.mp4".into(),
+            "video/mp4".into(),
+            &mut &b"sample"[..],
+        )?;
+        let Content::File { key, .. } = &content else {
+            unreachable!()
+        };
+        let path = store.path(key)?;
+        let card = Card {
+            id,
+            captured_at: Utc::now(),
+            content,
+            annotation: String::new(),
+            x: 20.,
+            y: 40.,
+        };
+        store.save(space.id, &card)?;
+        store.annotate(space.id, id, "What mattered")?;
+        store.move_card(space.id, id, 300., 400.)?;
+        store.select(space.id)?;
+        let orphan = Uuid::new_v4().to_string();
+        let orphan_path = store.path(&orphan)?;
+        fs::write(&orphan_path, b"interrupted")?;
+        fs::write(temp.path().join("staging/import-interrupted"), b"partial")?;
+        drop(store);
+
+        let store = Store::open(temp.path().into())?;
+        store.recover()?;
+        assert!(!orphan_path.exists());
+        assert_eq!(fs::read_dir(temp.path().join("staging"))?.count(), 0);
+        assert_eq!(fs::read(path)?, b"sample");
+        assert_eq!(store.active()?, Some(space.id));
+        let restored = &store.load()?[0].cards[0];
+        assert_eq!(restored.id, id);
+        assert_eq!(restored.annotation, "What mattered");
+        assert_eq!(restored.x, 300.);
+        assert_eq!(store.timeline(space.id)?[0].description, "What mattered");
+        Ok(())
+    }
+}
