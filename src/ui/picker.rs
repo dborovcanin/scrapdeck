@@ -277,8 +277,12 @@ impl Picker {
 
     fn open_canvas(&mut self, action: ToCanvas, window: &mut Window, cx: &mut Context<Self>) {
         let save = self.save.clone();
-        window.remove_window();
-        cx.defer(move |cx| save(action, cx).detach());
+        let picker = window.window_handle();
+        // Open the canvas before closing the picker: the app quits once its last window closes.
+        cx.defer(move |cx| {
+            save(action, cx).detach();
+            let _ = picker.update(cx, |_, window, _| window.remove_window());
+        });
     }
 
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
