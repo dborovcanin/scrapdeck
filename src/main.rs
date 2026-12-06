@@ -17,6 +17,12 @@ struct DesktopLifetime {
 
 impl Global for DesktopLifetime {}
 
+/// Whether the app runs in a desktop session rather than the headless fallback. Wayland has no
+/// primary display, so `primary_display` cannot answer this.
+fn graphical(cx: &App) -> bool {
+    cx.compositor_name() != "headless"
+}
+
 fn quit_if_idle(cx: &mut App) {
     let lifetime = cx.global::<DesktopLifetime>();
     if !lifetime.resident && lifetime.picker_saves == 0 && cx.windows().is_empty() {
@@ -85,7 +91,7 @@ fn run() -> Result<()> {
         .with_assets(ui::Assets)
         .with_quit_mode(QuitMode::Explicit);
     app.run(move |cx| {
-        if service && cx.primary_display().is_none() {
+        if service && !graphical(cx) {
             error_slot.replace(Some(anyhow::anyhow!(
                 "The desktop service needs a graphical session"
             )));
@@ -135,7 +141,8 @@ fn run() -> Result<()> {
             .detach();
         }
         #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
-        if cx.primary_display().is_some() {
+        // A picker started on its own exits when it closes, so it needs no tray icon.
+        if graphical(cx) && (service || view != Signal::Pick) {
             match tray::start(cx) {
                 Ok(actions) => cx
                     .spawn(async move |cx| {
@@ -283,7 +290,7 @@ fn focus_workspace(window: WindowHandle<gpui_component::Root>, cx: &mut App) -> 
     window.update(cx, |_, window, cx| {
         cx.activate(true);
         if !window.is_window_active()
-            && !(cx.primary_display().is_some() && sway("move scratchpad, scratchpad show"))
+            && !(graphical(cx) && sway("move scratchpad, scratchpad show"))
         {
             window.activate_window();
         }
