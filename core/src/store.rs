@@ -1,3 +1,4 @@
+use crate::schema;
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -113,7 +114,9 @@ pub struct Event {
 #[derive(Clone)]
 pub struct Store {
     pub root: PathBuf,
-    db: Arc<Mutex<Connection>>,
+    pub(crate) db: Arc<Mutex<Connection>>,
+    /// Long reads use their own WAL snapshot so they never wait on the writer.
+    pub(crate) reader: Arc<Mutex<Connection>>,
 }
 
 impl Store {
@@ -121,85 +124,15 @@ impl Store {
         fs::create_dir_all(root.join("attachments"))?;
         fs::create_dir_all(root.join("staging"))?;
         fs::create_dir_all(root.join("previews"))?;
-        let db = Connection::open(root.join("scrapdeck.sqlite3"))?;
-        db.pragma_update(None, "journal_mode", "WAL")?;
-        db.pragma_update(None, "synchronous", "FULL")?;
-        db.pragma_update(None, "foreign_keys", "ON")?;
-        let version: u32 = db.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        match version {
-            0 => db.execute_batch(
-                "BEGIN IMMEDIATE;
-                CREATE TABLE spaces (id TEXT PRIMARY KEY, name TEXT NOT NULL);
-                CREATE TABLE cards (
-                    id TEXT PRIMARY KEY,
-                    space TEXT NOT NULL REFERENCES spaces(id),
-                    captured_at TEXT NOT NULL,
-                    content TEXT NOT NULL,
-                    attachment TEXT,
-                    annotation TEXT NOT NULL DEFAULT '',
-                    x REAL NOT NULL,
-                    y REAL NOT NULL
-                );
-                CREATE INDEX cards_by_space ON cards(space);
-                CREATE INDEX cards_by_attachment ON cards(attachment) WHERE attachment IS NOT NULL;
-                CREATE TABLE events (
-                    seq INTEGER PRIMARY KEY,
-                    space TEXT NOT NULL REFERENCES spaces(id),
-                    card TEXT NOT NULL REFERENCES cards(id),
-                    occurred_at TEXT NOT NULL,
-                    description TEXT NOT NULL
-                );
-                CREATE INDEX events_by_space_time ON events(space, occurred_at, seq);
-                CREATE TABLE preferences (name TEXT PRIMARY KEY, value TEXT NOT NULL);
-                PRAGMA user_version = 1;
-                COMMIT;",
-            )?,
-            1..=4 => {}
-            _ => bail!("This library was created by a newer Scrapdeck version."),
-        }
-        if version < 2 {
-            db.execute_batch(
-                "BEGIN IMMEDIATE;
-                CREATE TABLE annotations (
-                    seq INTEGER PRIMARY KEY,
-                    card TEXT NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
-                    body TEXT NOT NULL
-                );
-                CREATE INDEX annotations_by_card ON annotations(card, seq);
-                INSERT INTO annotations (card, body)
-                    SELECT id, annotation FROM cards WHERE annotation <> '';
-                PRAGMA user_version = 2;
-                COMMIT;",
-            )?;
-        }
-        if version < 3 {
-            db.execute_batch(
-                "BEGIN IMMEDIATE;
-                ALTER TABLE cards ADD COLUMN deleted_seq INTEGER;
-                CREATE INDEX deleted_cards_by_space ON cards(space, deleted_seq DESC)
-                    WHERE deleted_seq IS NOT NULL;
-                PRAGMA user_version = 3;
-                COMMIT;",
-            )?;
-        }
-        if version < 4 {
-            db.execute_batch(
-                "BEGIN IMMEDIATE;
-                CREATE TABLE block_links (
-                    source TEXT NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
-                    target TEXT NOT NULL REFERENCES cards(id) ON DELETE CASCADE,
-                    label TEXT NOT NULL,
-                    PRIMARY KEY (source, target),
-                    CHECK (source <> target)
-                );
-                CREATE INDEX block_links_by_target ON block_links(target);
-                PRAGMA user_version = 4;
-                COMMIT;",
-            )?;
-        }
+        let path = root.join("scrapdeck.sqlite3");
+        let mut db = connect(&path)?;
+        schema::migrate(&mut db)?;
+        let reader = connect(&path)?;
+        reader.pragma_update(None, "query_only", true)?;
         Ok(Self {
             root,
             db: Arc::new(Mutex::new(db)),
+            reader: Arc::new(Mutex::new(reader)),
         })
     }
 
@@ -247,7 +180,7 @@ impl Store {
     }
 
     pub fn load(&self) -> Result<Vec<Space>> {
-        let db = self.db.lock().unwrap();
+        let db = self.reader.lock().unwrap();
         let mut spaces_query = db.prepare("SELECT id, name FROM spaces ORDER BY rowid")?;
         let mut cards_query = db.prepare(
             "SELECT id, captured_at, content, x, y FROM cards
@@ -533,7 +466,7 @@ impl Store {
     }
 
     pub fn timeline(&self, space: Uuid) -> Result<Vec<Event>> {
-        let db = self.db.lock().unwrap();
+        let db = self.reader.lock().unwrap();
         let mut statement = db.prepare(
             "SELECT card, occurred_at, description,
                     description = 'Captured' AND seq = MIN(seq) OVER (PARTITION BY card)
@@ -638,6 +571,16 @@ impl Store {
         staging.persist_noclobber(self.preview_path(id))?;
         Ok(())
     }
+}
+
+fn connect(path: &Path) -> Result<Connection> {
+    let db = Connection::open(path)?;
+    db.pragma_update(None, "journal_mode", "WAL")?;
+    db.pragma_update(None, "synchronous", "FULL")?;
+    db.pragma_update(None, "foreign_keys", "ON")?;
+    // The desktop app and agent tools can write the same library.
+    db.busy_timeout(std::time::Duration::from_secs(5))?;
+    Ok(db)
 }
 
 fn stamp(time: Timestamp) -> String {
@@ -857,7 +800,13 @@ mod tests {
         {
             let db = store.db.lock().unwrap();
             db.execute_batch(
-                "DROP TABLE block_links;
+                "DROP TRIGGER cards_indexed;
+                DROP TRIGGER cards_reindexed;
+                DROP TRIGGER cards_unindexed;
+                DROP VIEW card_text;
+                DROP TABLE card_search;
+                DROP TABLE search_dirty;
+                DROP TABLE block_links;
                 DROP TABLE annotations;
                 DROP INDEX deleted_cards_by_space;
                 ALTER TABLE cards DROP COLUMN deleted_seq;

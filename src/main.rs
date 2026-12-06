@@ -5,8 +5,8 @@ mod tray;
 mod ui;
 
 use anyhow::{Context, Result};
-use scrapdeck_core::store;
 use gpui::*;
+use scrapdeck_core::store;
 use std::{cell::RefCell, fs::OpenOptions, path::PathBuf, rc::Rc};
 
 fn main() {
