@@ -204,6 +204,10 @@ impl Config {
         }
     }
 
+    pub fn picker_border(&self, theme: &ThemeColor) -> Hsla {
+        color(&self.picker.border).unwrap_or(theme.primary)
+    }
+
     pub fn transparent(&self) -> bool {
         self.window.opacity.is_some_and(|opacity| opacity < 1.)
     }

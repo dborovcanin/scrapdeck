@@ -30,13 +30,15 @@ fn run() -> Result<()> {
         }
         #[cfg(target_os = "linux")]
         Some(arg) if arg == "--history" && args.next().is_none() => (false, Signal::History),
+        #[cfg(target_os = "linux")]
+        Some(arg) if arg == "--pick" && args.next().is_none() => (false, Signal::Pick),
         Some(arg) if (arg == "-h" || arg == "--help") && args.next().is_none() => {
             println!(
-                "Usage: scrapdeck [--service | --history]\n\n  --service  Wait for activation in the background (Linux)\n  --history  Open clipboard history (Linux)"
+                "Usage: scrapdeck [--service | --history | --pick]\n\n  --service  Wait for activation in the background (Linux)\n  --history  Open clipboard history (Linux)\n  --pick     Toggle the clipboard picker (Linux)"
             );
             return Ok(());
         }
-        _ => anyhow::bail!("Usage: scrapdeck [--service | --history]"),
+        _ => anyhow::bail!("Usage: scrapdeck [--service | --history | --pick]"),
     };
     let root = scrapdeck_core::library::directory()?;
     std::fs::create_dir_all(&root)?;
@@ -143,6 +145,26 @@ fn run() -> Result<()> {
 }
 
 fn open_requested_view(store: &store::Store, view: Signal, cx: &mut App) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    if view == Signal::Pick {
+        let store = store.clone();
+        return ui::picker::toggle(
+            Rc::new(move |id, cx| {
+                let added = activate_workspace(&store, cx).and_then(|()| {
+                    let (window, workspace) = workspace(cx).context("No workspace window")?;
+                    window.update(cx, |_, window, cx| {
+                        workspace.update(cx, |workspace, cx| {
+                            workspace.add_clipboard_entry(id, window, cx)
+                        })
+                    })
+                });
+                if let Err(error) = added {
+                    eprintln!("Scrapdeck: {error:#}");
+                }
+            }),
+            cx,
+        );
+    }
     activate_workspace(store, cx)?;
     #[cfg(target_os = "linux")]
     if view == Signal::History

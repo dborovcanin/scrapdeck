@@ -1,0 +1,427 @@
+//! Clipboard picker: a keyboard-first overlay over clipboard history, opened by `scrapdeck --pick`.
+//! It draws as a Wayland layer-shell overlay with an exclusive keyboard grab, like Rofi.
+
+use super::IconName;
+use crate::config;
+use gpui::layer_shell::{KeyboardInteractivity, LayerShellOptions};
+use gpui::prelude::*;
+use gpui::*;
+use gpui_component::{
+    ActiveTheme as _, Icon,
+    input::{Input, InputEvent, InputState},
+};
+use scrapdeck_capture::{Command, Entry, Kind, Reply, exchange, request};
+use std::{rc::Rc, sync::Arc, time::Duration};
+
+/// Adds a clipboard entry to the open canvas.
+pub type SaveEntry = Rc<dyn Fn(i64, &mut App)>;
+
+enum Preview {
+    Text(SharedString),
+    Image(Arc<Image>),
+}
+
+pub struct Picker {
+    query: Entity<InputState>,
+    entries: Vec<Entry>,
+    next: Option<i64>,
+    selected: usize,
+    generation: u64,
+    preview: Option<(i64, Preview)>,
+    preview_generation: u64,
+    message: Option<String>,
+    scroll: ScrollHandle,
+    save: SaveEntry,
+}
+
+/// Opens the picker, or closes it when it is already open.
+pub fn toggle(save: SaveEntry, cx: &mut App) -> anyhow::Result<()> {
+    if let Some(window) = cx
+        .windows()
+        .into_iter()
+        .find_map(|window| window.downcast::<Picker>())
+    {
+        return window.update(cx, |_, window, _| window.remove_window());
+    }
+    let picker = &config::current(cx).picker;
+    let bounds = Bounds::centered(None, size(px(picker.width), px(picker.height)), cx);
+    let options = |kind| WindowOptions {
+        app_id: Some("scrapdeck-picker".into()),
+        titlebar: None,
+        kind,
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_background: WindowBackgroundAppearance::Transparent,
+        is_movable: false,
+        is_resizable: false,
+        ..Default::default()
+    };
+    let overlay = WindowKind::LayerShell(LayerShellOptions {
+        namespace: "scrapdeck-picker".into(),
+        keyboard_interactivity: KeyboardInteractivity::Exclusive,
+        ..Default::default()
+    });
+    let build = move |window: &mut Window, cx: &mut App| cx.new(|cx| Picker::new(save, window, cx));
+    // Compositors without layer shell, and X11, get a pop-up window instead.
+    if cx.open_window(options(overlay), build.clone()).is_err() {
+        cx.open_window(options(WindowKind::PopUp), build)?;
+    }
+    Ok(())
+}
+
+impl Picker {
+    fn new(save: SaveEntry, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let query = cx.new(|cx| InputState::new(window, cx).placeholder("Search clipboard"));
+        cx.subscribe_in(&query, window, |this, _, event, window, cx| {
+            if matches!(event, InputEvent::Change) {
+                this.load(None, window, cx);
+            }
+        })
+        .detach();
+        query.update(cx, |query, cx| query.focus(window, cx));
+        // Like Rofi, clicking elsewhere dismisses the picker.
+        cx.observe_window_activation(window, |_, window, _| {
+            if !window.is_window_active() {
+                window.remove_window();
+            }
+        })
+        .detach();
+        let mut picker = Self {
+            query,
+            entries: Vec::new(),
+            next: None,
+            selected: 0,
+            generation: 0,
+            preview: None,
+            preview_generation: 0,
+            message: None,
+            scroll: ScrollHandle::new(),
+            save,
+        };
+        picker.load(None, window, cx);
+        picker
+    }
+
+    fn load(&mut self, before: Option<i64>, window: &mut Window, cx: &mut Context<Self>) {
+        self.generation += 1;
+        let generation = self.generation;
+        let query = self.query.read(cx).value().to_string();
+        let task = cx.background_spawn(async move { request(Command::List { query, before }) });
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |this, window, cx| {
+                if this.generation != generation {
+                    return;
+                }
+                match result {
+                    Ok(Reply::Page {
+                        entries,
+                        next_before,
+                        ..
+                    }) => {
+                        if before.is_none() {
+                            this.entries.clear();
+                            this.selected = 0;
+                            this.scroll.scroll_to_item(0);
+                        }
+                        this.entries.extend(entries);
+                        this.next = next_before;
+                        this.message = None;
+                        this.load_preview(window, cx);
+                    }
+                    Ok(_) => {
+                        this.message = Some("Unexpected reply from the clipboard service".into())
+                    }
+                    Err(error) => {
+                        this.message = Some(format!(
+                            "{error}. Start recording with scrapdeck-capture serve."
+                        ))
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Loads the selected entry's full text or image after a short pause, so holding an arrow
+    /// key does not fetch every entry on the way.
+    fn load_preview(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.preview_generation += 1;
+        let generation = self.preview_generation;
+        let Some(id) = self.entries.get(self.selected).map(|entry| entry.id) else {
+            self.preview = None;
+            return;
+        };
+        if self.preview.as_ref().is_some_and(|(shown, _)| *shown == id) {
+            return;
+        }
+        let timer = cx.background_executor().timer(Duration::from_millis(60));
+        cx.spawn_in(window, async move |this, cx| {
+            timer.await;
+            let fetch = cx.background_spawn(async move {
+                match exchange(Command::Get { id }, &[]).ok()? {
+                    (Reply::Text { text }, _) => {
+                        let text: String = text.chars().take(20_000).collect();
+                        Some(Preview::Text(text.into()))
+                    }
+                    (Reply::Png { .. }, bytes) => Some(Preview::Image(Arc::new(
+                        Image::from_bytes(ImageFormat::Png, bytes),
+                    ))),
+                    _ => None,
+                }
+            });
+            let preview = fetch.await;
+            let _ = this.update(cx, |this, cx| {
+                if this.preview_generation == generation {
+                    this.preview = preview.map(|preview| (id, preview));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn select(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
+        if index >= self.entries.len() {
+            if let Some(before) = self.next.take() {
+                self.load(Some(before), window, cx);
+            }
+            return;
+        }
+        self.selected = index;
+        self.scroll.scroll_to_item(index);
+        self.load_preview(window, cx);
+        cx.notify();
+    }
+
+    fn copy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.entries.get(self.selected).map(|entry| entry.id) else {
+            return;
+        };
+        match exchange(Command::Restore { id }, &[]) {
+            Ok(_) => window.remove_window(),
+            Err(error) => {
+                self.message = Some(error.to_string());
+                cx.notify();
+            }
+        }
+    }
+
+    fn delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(id) = self.entries.get(self.selected).map(|entry| entry.id) else {
+            return;
+        };
+        if let Err(error) = exchange(Command::Delete { id }, &[]) {
+            self.message = Some(error.to_string());
+        } else {
+            self.entries.remove(self.selected);
+            self.selected = self.selected.min(self.entries.len().saturating_sub(1));
+            self.preview = None;
+            self.load_preview(window, cx);
+        }
+        cx.notify();
+    }
+
+    fn save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(id) = self.entries.get(self.selected).map(|entry| entry.id) {
+            let save = self.save.clone();
+            window.remove_window();
+            cx.defer(move |cx| save(id, cx));
+        }
+    }
+
+    fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        let keys = &event.keystroke;
+        let control = keys.modifiers.control || keys.modifiers.platform;
+        let next = self.selected + 1;
+        let previous = self.selected.saturating_sub(1);
+        match (keys.key.as_str(), control, keys.modifiers.alt) {
+            ("escape", _, _) => window.remove_window(),
+            ("enter", false, false) => self.copy(window, cx),
+            ("down", false, false) | ("n", true, false) => self.select(next, window, cx),
+            ("up", false, false) | ("p", true, false) => self.select(previous, window, cx),
+            ("backspace", true, false) => self.delete(window, cx),
+            ("s", true, false) => self.save(window, cx),
+            (digit, false, true) if digit.len() == 1 && ("1"..="9").contains(&digit) => {
+                let index = digit.parse::<usize>().unwrap_or(1) - 1;
+                if index < self.entries.len() {
+                    self.selected = index;
+                    self.copy(window, cx);
+                }
+            }
+            _ => return,
+        }
+        cx.stop_propagation();
+    }
+}
+
+impl Render for Picker {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let theme = cx.theme();
+        let colors = theme.colors;
+        let radius = theme.radius_lg;
+        let mono = theme.mono_font_family.clone();
+        let config = config::current(cx);
+        let border = config.picker_border(&colors);
+        let border_width = config.picker.border_width;
+        let animation = config.animation.clone();
+        let _ = window;
+        let rows = self.entries.iter().enumerate().map(|(index, entry)| {
+            let selected = index == self.selected;
+            div()
+                .id(("pick", index))
+                .flex()
+                .items_center()
+                .gap_2()
+                .px_2()
+                .py_1()
+                .rounded_md()
+                .border_1()
+                .border_color(if selected {
+                    colors.primary
+                } else {
+                    gpui::transparent_black()
+                })
+                .when(selected, |row| row.bg(colors.primary.opacity(0.14)))
+                .hover(|row| row.bg(colors.secondary))
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                    this.select(index, window, cx);
+                    if event.click_count() == 2 {
+                        this.copy(window, cx);
+                    }
+                }))
+                .child(
+                    div()
+                        .w(px(18.))
+                        .flex_shrink_0()
+                        .text_xs()
+                        .text_color(colors.muted_foreground)
+                        .child(if index < 9 {
+                            format!("{}", index + 1)
+                        } else {
+                            String::new()
+                        }),
+                )
+                .child(
+                    Icon::new(match entry.kind {
+                        Kind::Image => IconName::Image,
+                        Kind::Link => IconName::Link,
+                        Kind::File => IconName::Paperclip,
+                        Kind::Text => IconName::FileText,
+                    })
+                    .size_4()
+                    .text_color(colors.muted_foreground),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex_1()
+                        .truncate()
+                        .child(entry.preview.clone()),
+                )
+        });
+        let preview = match &self.preview {
+            Some((_, Preview::Image(image))) => img(image.clone())
+                .size_full()
+                .object_fit(ObjectFit::Contain)
+                .into_any_element(),
+            Some((_, Preview::Text(text))) => div()
+                .id("pick-preview-text")
+                .size_full()
+                .overflow_y_scroll()
+                .font_family(mono)
+                .text_sm()
+                .whitespace_normal()
+                .child(text.clone())
+                .into_any_element(),
+            None => div().into_any_element(),
+        };
+        let key = |key: &'static str, label: &'static str| {
+            div()
+                .flex()
+                .gap_1()
+                .child(div().text_color(colors.foreground).child(key))
+                .child(label)
+        };
+        let panel = div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .rounded(radius)
+            .border(px(border_width))
+            .border_color(border)
+            .bg(colors.background)
+            .text_color(colors.foreground)
+            .child(Input::new(&self.query).cleanable(true))
+            .child(
+                div()
+                    .flex()
+                    .gap_4()
+                    .px_1()
+                    .text_xs()
+                    .text_color(colors.muted_foreground)
+                    .child(key("Enter", "copy"))
+                    .child(key("Ctrl+S", "add to canvas"))
+                    .child(key("Ctrl+⌫", "delete"))
+                    .child(key("Alt+1–9", "pick"))
+                    .when_some(self.message.clone(), |hints, message| {
+                        hints.child(
+                            div()
+                                .ml_auto()
+                                .text_color(colors.danger)
+                                .truncate()
+                                .child(message),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_1()
+                    .min_h_0()
+                    .gap_3()
+                    .child(
+                        div()
+                            .id("pick-list")
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.scroll)
+                            .flex()
+                            .flex_col()
+                            .gap_0p5()
+                            .children(rows),
+                    )
+                    .child(
+                        div()
+                            .w(relative(0.42))
+                            .flex_shrink_0()
+                            .p_2()
+                            .rounded_md()
+                            .bg(colors.secondary)
+                            .overflow_hidden()
+                            .child(preview),
+                    ),
+            );
+        div()
+            .id("picker")
+            .key_context("ScrapdeckPicker")
+            .size_full()
+            .capture_key_down(cx.listener(Self::on_key))
+            .child(if animation.enabled {
+                panel
+                    .with_animation(
+                        "picker-in",
+                        Animation::new(Duration::from_millis(animation.duration_ms))
+                            .with_easing(ease_out_quint()),
+                        |panel, delta| panel.opacity(delta).mt(px((1. - delta) * 10.)),
+                    )
+                    .into_any_element()
+            } else {
+                panel.into_any_element()
+            })
+    }
+}

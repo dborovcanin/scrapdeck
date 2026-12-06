@@ -7,6 +7,8 @@ mod icons;
 
 #[cfg(target_os = "linux")]
 mod history;
+#[cfg(target_os = "linux")]
+pub mod picker;
 mod search;
 mod writer;
 
@@ -436,6 +438,12 @@ impl Workspace {
             timeline_generation: 0,
             status: None,
         }
+    }
+
+    /// Adds a clipboard history entry to the open canvas.
+    #[cfg(target_os = "linux")]
+    pub fn add_clipboard_entry(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
+        self.add_clip(id, None, window, cx);
     }
 
     #[cfg(target_os = "linux")]

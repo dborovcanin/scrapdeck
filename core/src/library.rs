@@ -41,6 +41,8 @@ pub enum Signal {
     Activate,
     History,
     Reload,
+    /// Toggle the clipboard picker.
+    Pick,
 }
 
 impl Signal {
@@ -49,6 +51,7 @@ impl Signal {
             Self::Activate => b'A',
             Self::History => b'H',
             Self::Reload => b'R',
+            Self::Pick => b'P',
         }
     }
 
@@ -56,6 +59,7 @@ impl Signal {
         match byte {
             Some(b'H') => Self::History,
             Some(b'R') => Self::Reload,
+            Some(b'P') => Self::Pick,
             _ => Self::Activate,
         }
     }
