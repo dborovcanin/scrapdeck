@@ -1,7 +1,7 @@
 //! Clipboard picker: a keyboard-first overlay over clipboard history, opened by `scrapdeck --pick`.
 //! It draws as a Wayland layer-shell overlay with an exclusive keyboard grab, like Rofi.
 
-use super::IconName;
+use super::{IconName, icon_button};
 use crate::config;
 use gpui::layer_shell::{KeyboardInteractivity, LayerShellOptions};
 use gpui::prelude::*;
@@ -9,13 +9,28 @@ use gpui::*;
 use gpui_component::{
     ActiveTheme as _, Icon,
     input::{Input, InputEvent, InputState},
+    scroll::{Scrollbar, ScrollbarMode},
 };
 use scrapdeck_capture::{Command, Entry, Kind, Reply, exchange, request};
 use std::{rc::Rc, sync::Arc, time::Duration};
 
-/// Adds a clipboard entry to the last open canvas. With `open` set, it also shows that
-/// canvas; otherwise the task resolves to the canvas's name.
-pub type SaveEntry = Rc<dyn Fn(i64, bool, &mut App) -> Task<anyhow::Result<String>>>;
+/// What the picker asks of the last open canvas.
+pub enum ToCanvas {
+    /// Add a clipboard entry without showing the canvas.
+    Add(i64),
+    /// Add a clipboard entry, then show the canvas.
+    AddAndOpen(i64),
+    /// Show the canvas.
+    Open,
+}
+
+/// Carries out a [`ToCanvas`] request. For [`ToCanvas::Add`] the task resolves to the
+/// canvas's name.
+pub type SaveEntry = Rc<dyn Fn(ToCanvas, &mut App) -> Task<anyhow::Result<String>>>;
+
+/// How long focus may be gone before the picker closes. Sway briefly takes focus from an
+/// overlay when the pointer crosses another window, then hands it back.
+const FOCUS_GRACE: Duration = Duration::from_millis(200);
 
 enum Preview {
     Text(SharedString),
@@ -81,6 +96,22 @@ impl Picker {
         })
         .detach();
         query.update(cx, |query, cx| query.focus(window, cx));
+        // Like Rofi, the picker closes when another window takes the keyboard.
+        cx.observe_window_activation(window, |_, window, cx| {
+            if window.is_window_active() {
+                return;
+            }
+            cx.spawn_in(window, async move |_, cx| {
+                cx.background_executor().timer(FOCUS_GRACE).await;
+                let _ = cx.update(|window, _| {
+                    if !window.is_window_active() {
+                        window.remove_window();
+                    }
+                });
+            })
+            .detach();
+        })
+        .detach();
         let mut picker = Self {
             query,
             entries: Vec::new(),
@@ -223,13 +254,11 @@ impl Picker {
         let Some(id) = self.entries.get(self.selected).map(|entry| entry.id) else {
             return;
         };
-        let save = self.save.clone();
         if open {
-            window.remove_window();
-            cx.defer(move |cx| save(id, true, cx).detach());
+            self.open_canvas(ToCanvas::AddAndOpen(id), window, cx);
             return;
         }
-        let task = save(id, false, cx);
+        let task = (self.save)(ToCanvas::Add(id), cx);
         self.message = None;
         self.notice = Some("Adding…".into());
         cx.notify();
@@ -247,6 +276,12 @@ impl Picker {
             });
         })
         .detach();
+    }
+
+    fn open_canvas(&mut self, action: ToCanvas, window: &mut Window, cx: &mut Context<Self>) {
+        let save = self.save.clone();
+        window.remove_window();
+        cx.defer(move |cx| save(action, cx).detach());
     }
 
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -312,15 +347,11 @@ impl Render for Picker {
                 }))
                 .child(
                     div()
-                        .w(px(18.))
+                        .w(px(22.))
                         .flex_shrink_0()
                         .text_xs()
                         .text_color(colors.muted_foreground)
-                        .child(if index < 9 {
-                            format!("{}", index + 1)
-                        } else {
-                            String::new()
-                        }),
+                        .child(format!("{}", index + 1)),
                 )
                 .child(
                     Icon::new(match entry.kind {
@@ -395,10 +426,9 @@ impl Render for Picker {
                     .text_xs()
                     .text_color(colors.muted_foreground)
                     .child(key(&["Enter"], "copy"))
-                    .child(key(&["Alt", "1–9"], "pick"))
                     .child(key(&["Ctrl", "S"], "add to canvas"))
-                    .child(key(&["Ctrl", "Shift", "S"], "add and open"))
                     .child(key(&["Ctrl", "Backspace"], "delete"))
+                    .child(div().flex_1())
                     .map(|hints| {
                         let status = match (&self.message, &self.notice) {
                             (Some(message), _) => Some((message.clone(), colors.danger)),
@@ -406,9 +436,24 @@ impl Render for Picker {
                             (None, None) => None,
                         };
                         hints.when_some(status, |hints, (status, color)| {
-                            hints.child(div().ml_auto().text_color(color).truncate().child(status))
+                            hints.child(div().text_color(color).truncate().child(status))
                         })
-                    }),
+                    })
+                    .child(
+                        icon_button(
+                            cx,
+                            "pick-canvas",
+                            IconName::LayoutDashboard,
+                            "Canvas",
+                            false,
+                        )
+                        .flex_shrink_0()
+                        .px_2()
+                        .py_0p5()
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_canvas(ToCanvas::Open, window, cx)
+                        })),
+                    ),
             )
             .child(
                 div()
@@ -418,15 +463,29 @@ impl Render for Picker {
                     .gap_3()
                     .child(
                         div()
-                            .id("pick-list")
+                            .relative()
                             .flex_1()
                             .min_w_0()
-                            .overflow_y_scroll()
-                            .track_scroll(&self.scroll)
-                            .flex()
-                            .flex_col()
-                            .gap_0p5()
-                            .children(rows),
+                            .child(
+                                div()
+                                    .id("pick-list")
+                                    .size_full()
+                                    .pr_3()
+                                    .overflow_y_scroll()
+                                    .track_scroll(&self.scroll)
+                                    .flex()
+                                    .flex_col()
+                                    .gap_0p5()
+                                    .children(rows),
+                            )
+                            .child(
+                                div().absolute().inset_0().child(
+                                    Scrollbar::vertical(&self.scroll)
+                                        .id("pick-scrollbar")
+                                        .mode(ScrollbarMode::Always)
+                                        .viewport_from_layout(),
+                                ),
+                            ),
                     )
                     .child(
                         div()

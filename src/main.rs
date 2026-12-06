@@ -149,8 +149,19 @@ fn open_requested_view(store: &store::Store, view: Signal, cx: &mut App) -> Resu
     if view == Signal::Pick {
         let store = store.clone();
         return ui::picker::toggle(
-            Rc::new(move |id, open, cx| {
-                if !open {
+            Rc::new(move |action, cx| {
+                use ui::picker::ToCanvas;
+                let id = match action {
+                    ToCanvas::Add(id) => id,
+                    ToCanvas::AddAndOpen(id) => id,
+                    ToCanvas::Open => {
+                        if let Err(error) = activate_workspace(&store, cx) {
+                            eprintln!("Scrapdeck: {error:#}");
+                        }
+                        return Task::ready(Ok(String::new()));
+                    }
+                };
+                if matches!(action, ToCanvas::Add(_)) {
                     // Add straight to the library, then refresh the canvas if it is open.
                     let store = store.clone();
                     let added = cx.background_spawn(async move { ui::add_to_canvas(&store, id) });
