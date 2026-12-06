@@ -44,16 +44,31 @@ actions!(
         Dismiss,
         OpenHistory,
         OpenSearch,
+        LinkBlock,
         TogglePan,
         FitCanvas
     ]
 );
 
 pub fn bind_keys(cx: &mut App) {
-    let (paste, force_paste, compose, submit, find) = if cfg!(target_os = "macos") {
-        ("cmd-v", "cmd-shift-v", "cmd-n", "cmd-enter", "cmd-k")
+    let (paste, force_paste, compose, submit, find, link) = if cfg!(target_os = "macos") {
+        (
+            "cmd-v",
+            "cmd-shift-v",
+            "cmd-n",
+            "cmd-enter",
+            "cmd-k",
+            "cmd-l",
+        )
     } else {
-        ("ctrl-v", "ctrl-shift-v", "ctrl-n", "ctrl-enter", "ctrl-k")
+        (
+            "ctrl-v",
+            "ctrl-shift-v",
+            "ctrl-n",
+            "ctrl-enter",
+            "ctrl-k",
+            "ctrl-l",
+        )
     };
     #[cfg(target_os = "linux")]
     cx.bind_keys([KeyBinding::new(
@@ -68,6 +83,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new(force_paste, CaptureClipboard, Some("Scrapdeck")),
         KeyBinding::new(compose, Compose, Some("Scrapdeck")),
         KeyBinding::new(find, OpenSearch, Some("Scrapdeck")),
+        KeyBinding::new(link, LinkBlock, Some("Scrapdeck")),
         KeyBinding::new("/", OpenSearch, Some("ScrapdeckCanvas")),
         KeyBinding::new(submit, Submit, Some("Scrapdeck")),
         KeyBinding::new("escape", Dismiss, Some("Scrapdeck")),
@@ -807,7 +823,7 @@ impl Workspace {
                 return;
             }
             self.link_source = None;
-            self.edit_link(source, id, window, cx);
+            self.connect(source, id, window, cx);
         } else {
             self.set_panel(Panel::Card(id), window, cx);
         }
@@ -827,6 +843,28 @@ impl Workspace {
             self.link_source = None;
             self.edit_link(link.source, target, window, cx);
         }
+    }
+
+    /// Links two blocks right away, then offers the label editor. Esc keeps the link unlabelled.
+    fn connect(&mut self, source: Uuid, target: Uuid, window: &mut Window, cx: &mut Context<Self>) {
+        let space = self.space().id;
+        let exists = self.spaces[self.active]
+            .links
+            .iter()
+            .any(|link| link.source == source && link.target == target);
+        if !exists && source != target {
+            let link = BlockLink {
+                source,
+                target,
+                label: String::new(),
+            };
+            let saved = link.clone();
+            self.writer
+                .write(move |store| store.save_link(space, &saved));
+            self.spaces[self.active].links.push(link);
+            self.report(false, "Linked. Add a label or press Esc", cx);
+        }
+        self.edit_link(source, target, window, cx);
     }
 
     fn edit_link(
@@ -2258,6 +2296,7 @@ impl Workspace {
                                 .child(excerpt(card.content.label(), 6000)),
                         )
                         .child(card_actions)
+                        .child(self.card_links(id, cx))
                         .child(
                             div()
                                 .mt_5()
@@ -2310,6 +2349,96 @@ impl Workspace {
             }
         }
         section
+    }
+
+    /// The block's links. A row opens the other block; its label opens the link editor.
+    fn card_links(&self, id: Uuid, cx: &mut Context<Self>) -> Div {
+        let colors = cx.theme().colors;
+        let space = self.space();
+        let rows = space.links.iter().filter_map(|link| {
+            let (other, outgoing) = if link.source == id {
+                (link.target, true)
+            } else if link.target == id {
+                (link.source, false)
+            } else {
+                return None;
+            };
+            let card = space.cards.iter().find(|card| card.id == other)?;
+            let (source, target) = (link.source, link.target);
+            let label = if link.label.is_empty() {
+                "Add label".to_owned()
+            } else {
+                excerpt(&link.label, 40)
+            };
+            Some(
+                div()
+                    .id(SharedString::from(format!("card-link-{source}-{target}")))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_2()
+                    .py_1()
+                    .rounded_md()
+                    .cursor_pointer()
+                    .hover(|row| row.bg(colors.secondary))
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if this.reveal_card(other) {
+                            this.set_panel(Panel::Card(other), window, cx);
+                        }
+                    }))
+                    .child(div().text_color(colors.primary).child(if outgoing {
+                        "→"
+                    } else {
+                        "←"
+                    }))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .truncate()
+                            .text_sm()
+                            .child(scrapdeck_core::search::title(card.content.label())),
+                    )
+                    .child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "card-link-label-{source}-{target}"
+                            )))
+                            .flex_shrink_0()
+                            .text_xs()
+                            .text_color(colors.muted_foreground)
+                            .hover(|label| label.text_color(colors.foreground))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.edit_link(source, target, window, cx);
+                            }))
+                            .child(label),
+                    ),
+            )
+        });
+        div()
+            .mt_5()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_sm()
+                    .font_weight(FontWeight::MEDIUM)
+                    .child("Links")
+                    .child(
+                        button(cx, "link-to", "Link to…", false)
+                            .text_xs()
+                            .py_0p5()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.open_link_picker(id, window, cx)
+                            })),
+                    ),
+            )
+            .children(rows)
     }
 
     fn annotation_editor(&self, cx: &mut Context<Self>) -> Div {
@@ -2381,6 +2510,11 @@ impl Render for Workspace {
             .flex()
             .bg(colors.background)
             .on_action(cx.listener(|this, _: &OpenSearch, window, cx| this.open_search(window, cx)))
+            .on_action(cx.listener(|this, _: &LinkBlock, window, cx| {
+                if let Panel::Card(id) = this.panel {
+                    this.open_link_picker(id, window, cx);
+                }
+            }))
             .text_color(colors.foreground)
             .on_action(cx.listener(|this, _: &CaptureClipboard, window, cx| this.paste(window, cx)))
             .on_action(

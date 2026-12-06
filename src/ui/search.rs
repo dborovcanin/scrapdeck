@@ -9,11 +9,14 @@ use gpui_component::{
 };
 use scrapdeck_core::search::Hit;
 use std::{ops::Range, time::Duration};
+use uuid::Uuid;
 
 const RESULTS: usize = 40;
 
 pub(super) struct SearchView {
     pub(super) open: bool,
+    /// Picking a link target for this block, limited to its canvas.
+    link_from: Option<Uuid>,
     query: Entity<InputState>,
     hits: Vec<Hit>,
     selected: usize,
@@ -35,6 +38,7 @@ impl SearchView {
         .detach();
         Self {
             open: false,
+            link_from: None,
             query,
             hits: Vec::new(),
             selected: 0,
@@ -47,7 +51,26 @@ impl SearchView {
 
 impl Workspace {
     pub(super) fn open_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_search(None, window, cx);
+    }
+
+    pub(super) fn open_link_picker(
+        &mut self,
+        from: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.show_search(Some(from), window, cx);
+    }
+
+    fn show_search(
+        &mut self,
+        link_from: Option<Uuid>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.search.open = true;
+        self.search.link_from = link_from;
         self.search
             .query
             .update(cx, |query, cx| query.focus(window, cx));
@@ -57,6 +80,7 @@ impl Workspace {
 
     fn close_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.search.open = false;
+        self.search.link_from = None;
         self.search.generation += 1;
         self.focus.focus(window, cx);
         cx.notify();
@@ -67,6 +91,8 @@ impl Workspace {
         let generation = self.search.generation;
         let query = self.search.query.read(cx).value().to_string();
         let store = self.store.clone();
+        let link_from = self.search.link_from;
+        let canvas = link_from.map(|_| self.space().id);
         let timer = cx.background_executor().timer(delay);
         cx.spawn_in(window, async move |this, cx| {
             timer.await;
@@ -75,8 +101,13 @@ impl Workspace {
                 return;
             }
             let result = cx
-                .background_spawn(async move { store.search(&query, None, RESULTS) })
-                .await;
+                .background_spawn(async move { store.search(&query, canvas, RESULTS + 1) })
+                .await
+                .map(|mut hits| {
+                    hits.retain(|hit| Some(hit.card) != link_from);
+                    hits.truncate(RESULTS);
+                    hits
+                });
             let _ = this.update(cx, |this, cx| {
                 let search = &mut this.search;
                 if search.generation != generation {
@@ -111,6 +142,11 @@ impl Workspace {
             return;
         };
         let (canvas, card) = (hit.canvas, hit.card);
+        if let Some(source) = self.search.link_from {
+            self.close_search(window, cx);
+            self.connect(source, card, window, cx);
+            return;
+        }
         let Some(position) = self.spaces.iter().position(|space| space.id == canvas) else {
             return;
         };
@@ -137,6 +173,13 @@ impl Workspace {
             .filter(|term| !term.is_empty())
             .map(str::to_lowercase)
             .collect();
+        let linking = search.link_from.and_then(|id| {
+            let card = self.space().cards.iter().find(|card| card.id == id)?;
+            Some(format!(
+                "Link “{}” to…",
+                super::excerpt(card.content.label(), 48)
+            ))
+        });
         let empty = if search.error.is_some() {
             None
         } else if query.trim().is_empty() {
@@ -186,6 +229,16 @@ impl Workspace {
                     .shadow_lg()
                     .overflow_hidden()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .when_some(linking, |palette, title| {
+                        palette.child(
+                            div()
+                                .px_4()
+                                .pt_3()
+                                .text_sm()
+                                .text_color(colors.muted_foreground)
+                                .child(title),
+                        )
+                    })
                     .child(
                         div()
                             .p_2()
@@ -311,12 +364,14 @@ mod tests {
     use std::{cell::RefCell, rc::Rc, time::Duration};
 
     #[test]
-    fn search_jumps_to_a_block_on_another_canvas() -> anyhow::Result<()> {
+    fn search_jumps_to_blocks_and_picks_link_targets() -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
         let store = Store::open(root.path().into())?;
-        store.create("Inbox".into())?;
+        let inbox = store.create("Inbox".into())?;
+        store.add_text(inbox.id, "Unrelated inbox note".into(), None)?;
         let research = store.create("Research".into())?;
         let card = store.add_text(research.id, "Latency budget for the API".into(), None)?;
+        let target = store.add_text(research.id, "Caching plan".into(), None)?;
         let spaces = store.load()?;
         let outcome = Rc::new(RefCell::new(None));
         let result_slot = outcome.clone();
@@ -327,7 +382,7 @@ mod tests {
                 bind_keys(cx);
                 let window = cx
                     .open_window(WindowOptions::default(), |window, cx| {
-                        cx.new(|cx| Workspace::new(store, spaces, 0, window, cx))
+                        cx.new(|cx| Workspace::new(store.clone(), spaces, 0, window, cx))
                     })
                     .unwrap();
                 cx.spawn(async move |cx| {
@@ -352,8 +407,38 @@ mod tests {
                             anyhow::ensure!(!view.search.open);
                             anyhow::ensure!(view.space().id == research.id);
                             anyhow::ensure!(view.panel == Panel::Card(card.id));
+                            view.search
+                                .query
+                                .update(cx, |query, cx| query.set_value("", window, cx));
+                            view.open_link_picker(card.id, window, cx);
+                            view.search.hits.clear();
                             anyhow::Ok(())
                         })??;
+                        for _ in 0..100 {
+                            if window.update(cx, |view, _, _| !view.search.hits.is_empty())? {
+                                break;
+                            }
+                            cx.background_executor()
+                                .timer(Duration::from_millis(10))
+                                .await;
+                        }
+                        window.update(cx, |view, window, cx| {
+                            // The source block and blocks on other canvases are not offered.
+                            anyhow::ensure!(view.search.hits.len() == 1);
+                            anyhow::ensure!(view.search.hits[0].card == target.id);
+                            view.open_hit(0, window, cx);
+                            anyhow::ensure!(view.panel == Panel::Link(card.id, target.id));
+                            anyhow::Ok(())
+                        })??;
+                        for _ in 0..100 {
+                            if !store.load()?[1].links.is_empty() {
+                                break;
+                            }
+                            cx.background_executor()
+                                .timer(Duration::from_millis(10))
+                                .await;
+                        }
+                        anyhow::ensure!(store.load()?[1].links[0].target == target.id);
                         anyhow::Ok(())
                     }
                     .await;
