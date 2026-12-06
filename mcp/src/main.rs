@@ -21,6 +21,7 @@ Serves Scrapdeck to MCP clients over stdio. For example:
   --read-only     Hide tools that change the library
   --canvas ID     Limit every tool to one canvas
   --no-clipboard  Hide clipboard history tools
+  --attachments MODE  Use metadata, excerpts, or full (default)
   --library DIR   Use this library instead of SCRAPDECK_DATA_DIR or the default
 ";
 
@@ -39,6 +40,14 @@ fn run() -> Result<()> {
         match arg.as_str() {
             "--read-only" => scope.read_only = true,
             "--no-clipboard" => scope.clipboard = false,
+            "--attachments" => {
+                scope.attachments = match args.next().as_deref() {
+                    Some("metadata") => tools::Attachments::Metadata,
+                    Some("excerpts") => tools::Attachments::Excerpts,
+                    Some("full") => tools::Attachments::Full,
+                    _ => bail!("--attachments expects metadata, excerpts, or full"),
+                };
+            }
             "--canvas" => {
                 let id = args.next().context("--canvas needs a canvas ID")?;
                 scope.canvas = Some(id.parse().context("Invalid canvas ID")?);
@@ -141,6 +150,46 @@ fn error(id: Value, code: i64, message: &str) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restricts_scoped_attachment_reads_and_edits() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let store = Store::open(temp.path().into())?;
+        let canvas = store.create("Inbox".into())?.id;
+        let id = uuid::Uuid::new_v4();
+        let file = store.import(
+            id,
+            "source.txt".into(),
+            "text/plain".into(),
+            &mut &b"private text"[..],
+        )?;
+        store.append(canvas, id, std::time::SystemTime::now().into(), file, None)?;
+
+        for (attachments, text) in [
+            (tools::Attachments::Metadata, None),
+            (tools::Attachments::Excerpts, Some("private text")),
+        ] {
+            let server = Server::new(
+                store.clone(),
+                Scope {
+                    canvas: Some(canvas),
+                    clipboard: false,
+                    read_only: true,
+                    attachments,
+                },
+            );
+            let block = server.call("get_block", &json!({"id": id})).unwrap()?;
+            assert_eq!(block["content"]["file_name"], "source.txt");
+            assert_eq!(block["content"]["text"].as_str(), text);
+            assert!(block["content"].get("path").is_none());
+            assert!(
+                server
+                    .call("annotate_block", &json!({"id": id, "text": "new note"}))
+                    .is_none()
+            );
+        }
+        Ok(())
+    }
 
     #[test]
     fn speaks_json_rpc_over_lines() -> Result<()> {

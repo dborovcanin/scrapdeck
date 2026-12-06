@@ -21,6 +21,14 @@ pub struct Scope {
     pub read_only: bool,
     pub canvas: Option<Uuid>,
     pub clipboard: bool,
+    pub attachments: Attachments,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Attachments {
+    Metadata,
+    Excerpts,
+    Full,
 }
 
 impl Default for Scope {
@@ -29,6 +37,7 @@ impl Default for Scope {
             read_only: false,
             canvas: None,
             clipboard: cfg!(target_os = "linux"),
+            attachments: Attachments::Full,
         }
     }
 }

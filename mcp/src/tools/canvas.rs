@@ -1,6 +1,6 @@
 //! Read-only tools over canvases and blocks.
 
-use super::{Server, Spec, block_id, limit};
+use super::{Attachments, Server, Spec, block_id, limit};
 use anyhow::{Context, Result, bail};
 use scrapdeck_core::{
     search::title,
@@ -145,14 +145,20 @@ fn get_block(server: &Server, id: Uuid) -> Result<Value> {
             key,
             ..
         } => {
-            let path = server.store.path(key)?;
             let textual = mime.starts_with("text/")
                 || ["application/json", "application/xml", "application/toml"]
                     .contains(&mime.as_str());
-            let inline = (textual && *bytes <= MAX_INLINE_FILE)
-                .then(|| std::fs::read_to_string(&path).ok())
-                .flatten();
-            json!({"file_name": name, "mime": mime, "bytes": bytes, "path": path, "text": inline})
+            let access = server.scope.attachments;
+            let mut metadata = json!({"file_name": name, "mime": mime, "bytes": bytes});
+            if access == Attachments::Full {
+                metadata["path"] = json!(server.store.path(key)?);
+                metadata["text"] = Value::Null;
+            }
+            if access != Attachments::Metadata && textual && *bytes <= MAX_INLINE_FILE {
+                let path = server.store.path(key)?;
+                metadata["text"] = json!(std::fs::read_to_string(&path).ok());
+            }
+            metadata
         }
     };
     Ok(json!({

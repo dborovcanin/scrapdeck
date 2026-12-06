@@ -1,5 +1,5 @@
 use crate::{
-    agent::{Provider, Scope, Tools, run_provider},
+    agent::{Access, Provider, Scope, Tools, run_provider},
     store::{Space, Store},
 };
 use gpui::prelude::*;
@@ -25,6 +25,7 @@ struct Turn {
     answer: SharedString,
     provider: Provider,
     citations: Vec<(Uuid, String)>,
+    excerpts: bool,
 }
 
 fn resolve_citations(store: &Store, canvas: Uuid, answer: &str) -> Vec<(Uuid, String)> {
@@ -58,6 +59,7 @@ struct Pending {
     question: String,
     provider: Provider,
     cancelled: Arc<AtomicBool>,
+    excerpts: bool,
 }
 
 type OpenSource = Rc<dyn Fn(Uuid, &mut Window, &mut App)>;
@@ -74,6 +76,7 @@ pub struct ChatPane {
     scope: Option<Scope>,
     turns: Vec<Turn>,
     pending: Option<Pending>,
+    access: Access,
     status: Option<(bool, String)>,
     scroll: ScrollHandle,
     open_source: OpenSource,
@@ -115,6 +118,7 @@ impl ChatPane {
             scope: None,
             turns: Vec::new(),
             pending: None,
+            access: Access::default(),
             status: None,
             scroll: ScrollHandle::new(),
             open_source,
@@ -128,6 +132,7 @@ impl ChatPane {
             .is_some_and(|scope| scope.id != space.id)
         {
             self.turns.clear();
+            self.access = Access::default();
             self.status = None;
             self.draft
                 .update(cx, |state, cx| state.set_value("", window, cx));
@@ -183,24 +188,42 @@ impl ChatPane {
             .selected_value()
             .copied()
             .unwrap_or(Provider::Codex);
-        let tools = Tools::for_canvas(scope.id);
-        let canvas = scope.id;
-        let prompt = scope.prompt(
-            &question,
-            self.turns.iter().map(Turn::pair),
-            tools.is_some(),
-        );
+        let access = self.access;
+        let scope = scope.clone();
+        let submitted = question.clone();
+        let history: Vec<_> = self
+            .turns
+            .iter()
+            .rev()
+            .filter(|turn| access.excerpts || !turn.excerpts)
+            .take(4)
+            .map(|turn| (turn.question.clone(), turn.answer.clone()))
+            .collect();
         let cancelled = Arc::new(AtomicBool::new(false));
         let cancel = cancelled.clone();
         let (sender, receiver) = async_channel::bounded(1);
         match std::thread::Builder::new()
             .name("scrapdeck-chat".into())
             .spawn(move || {
-                let answer =
+                let tools = Tools::for_canvas(scope.id, &store.root, access);
+                let answer = if tools.is_none() && (access.edits || access.excerpts) {
+                    Err(anyhow::anyhow!(
+                        "Install scrapdeck-mcp to use canvas edits or attachment excerpts."
+                    ))
+                } else {
+                    let prompt = scope.prompt(
+                        &submitted,
+                        history
+                            .iter()
+                            .rev()
+                            .map(|(question, answer)| (question.as_ref(), answer.as_ref())),
+                        tools.as_ref().map(|_| access),
+                    );
                     run_provider(provider, &prompt, tools.as_ref(), &cancel).map(|answer| {
-                        let citations = resolve_citations(&store, canvas, &answer);
+                        let citations = resolve_citations(&store, scope.id, &answer);
                         (answer, citations)
-                    });
+                    })
+                };
                 let _ = sender.send_blocking(answer);
             }) {
             Ok(_) => {}
@@ -214,7 +237,9 @@ impl ChatPane {
             question,
             provider,
             cancelled,
+            excerpts: access.excerpts,
         });
+        self.access = Access::default();
         self.status = None;
         self.draft
             .update(cx, |state, cx| state.set_value("", window, cx));
@@ -231,6 +256,7 @@ impl ChatPane {
                         answer: answer.into(),
                         provider,
                         citations,
+                        excerpts: pending.excerpts,
                     }),
                     failure => {
                         let message = failure.ok().and_then(Result::err).map_or_else(
@@ -257,11 +283,18 @@ impl ChatPane {
         if question.trim().is_empty() || question.chars().count() > 4000 {
             self.status = Some((true, "Enter a question of 1 to 4,000 characters.".into()));
         } else {
-            cx.write_to_clipboard(ClipboardItem::new_string(scope.prompt(
-                question.trim(),
-                self.turns.iter().map(Turn::pair),
-                false,
-            )));
+            cx.write_to_clipboard(ClipboardItem::new_string(
+                scope.prompt(
+                    question.trim(),
+                    self.turns
+                        .iter()
+                        .filter(|turn| !turn.excerpts)
+                        .map(Turn::pair)
+                        .collect::<Vec<_>>()
+                        .into_iter(),
+                    None,
+                ),
+            ));
             self.status = Some((false, "Question and canvas context copied".into()));
         }
         cx.notify();
@@ -340,8 +373,7 @@ impl Render for ChatPane {
                         feed.child(
                             div()
                                 .text_color(colors.muted_foreground)
-                                .child("Ask about this canvas, or ask the agent to add notes, link blocks, or star \
-                                    favorites. It can change only this canvas and cannot delete."),
+                                .child("Ask about this canvas. Enable edits or text attachments for the next request."),
                         )
                     })
                     .children(self.turns.iter().enumerate().map(|(index, turn)| {
@@ -420,6 +452,23 @@ impl Render for ChatPane {
                                 .child(message.clone()),
                         )
                     })
+                    .when(!busy, |composer| composer.child(
+                        div().flex().flex_wrap().gap_2().mb_2()
+                            .child(Button::new("chat-write-access").small().outline()
+                                .label(if self.access.edits { "Canvas edits on" } else { "Canvas edits off" })
+                                .tooltip("Allow edits to this canvas for the next request")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.access.edits = !this.access.edits;
+                                    cx.notify();
+                                })))
+                            .child(Button::new("chat-attachment-access").small().outline()
+                                .label(if self.access.excerpts { "Text attachments on" } else { "Text attachments off" })
+                                .tooltip("Allow the provider to read small text attachments for the next request")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.access.excerpts = !this.access.excerpts;
+                                    cx.notify();
+                                })))
+                    ))
                     .child(
                         div()
                             .flex()
