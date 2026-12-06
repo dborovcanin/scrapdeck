@@ -1,6 +1,6 @@
 # Scrapdeck
 
-Scrapdeck is a local-first desktop scratchpad built with Rust and GPUI. Paste a thought or screenshot, drop in a file, add an optional note, and get back to what you were doing. Give each project its own canvas and revisit what you saved in its timeline.
+Scrapdeck is a local-first desktop scratchpad built with Rust and GPUI. Paste a thought or screenshot, drop in a file, add an optional note, and get back to what you were doing. Give each project its own canvas, link related blocks, and revisit what you saved in its timeline. Coding agents can search and add to the same library through MCP.
 
 ## Getting started
 
@@ -8,7 +8,7 @@ Scrapdeck needs Rust through rustup, Git 2.30 or newer for the SHA-256 repositor
 
 ### Install on Linux
 
-Scrapdeck has two executables. `scrapdeck-capture serve` records clipboard history in the background. Other `scrapdeck-capture` commands let scripts, Rofi, and agents query that service. `scrapdeck` opens the desktop app with History and the canvas workspace.
+Scrapdeck has three executables. `scrapdeck` opens the desktop app with History and the canvas workspace. `scrapdeck-capture serve` records clipboard history in the background, and its other commands let scripts and Rofi query it. `scrapdeck-mcp` serves the library and clipboard history to agents.
 
 Install the build dependencies for your distribution.
 
@@ -55,23 +55,18 @@ Use a native Rust toolchain with Xcode command-line tools on macOS or the Visual
 
 Install `wl-clipboard` for Wayland or `xclip` for native X11. Wayland requires clipboard data-control support, as provided by Sway. X11 uses XFixes selection events. Scrapdeck uses Wayland when both are available.
 
-Start the capture service from a terminal inside your graphical session to begin recording. It keeps running with the desktop app closed.
+The quickest start is **Start recording** in **Clipboard history**. It launches the capture service in the background, and recording continues after the window closes. From a terminal inside your graphical session, `scrapdeck-capture serve` does the same in the foreground.
 
-```sh
-scrapdeck-capture serve     # foreground, stop with Ctrl+C
-```
-
-To leave it running through the systemd user manager instead:
+To start recording with every graphical session, enable the systemd user unit. Your session must export `WAYLAND_DISPLAY` or `DISPLAY` to the user manager, as most desktops and the Sway systemd integration do.
 
 ```sh
 systemctl --user daemon-reload
-systemctl --user import-environment WAYLAND_DISPLAY  # Wayland
-# systemctl --user import-environment DISPLAY       # instead, on native X11
-systemctl --user start scrapdeck-capture.service
+systemctl --user import-environment WAYLAND_DISPLAY  # or DISPLAY on native X11
+systemctl --user enable --now scrapdeck-capture.service
 scrapdeck-capture status
 ```
 
-Stop it with `systemctl --user stop scrapdeck-capture.service`. Its unit is separate from `scrapdeck.service`, which keeps the desktop app ready to open from a shortcut or the tray.
+Stop it with `systemctl --user stop scrapdeck-capture.service`, or `disable --now` to stop starting it. Its unit is separate from `scrapdeck.service`, which keeps the desktop app ready to open from a shortcut or the tray.
 
 Open **Clipboard history** with **Ctrl+Shift+H** or run `scrapdeck --history` from a desktop shortcut. Search, use the arrow keys to select a result, and press **Enter** to copy it. The selected image shows a thumbnail. Choose a canvas in **Save to**, then click **Save** on an item. Images and paths to existing local files are imported as attachments. The resulting block survives deletion of the source file or history entry.
 
@@ -102,7 +97,9 @@ Scripts and local agents can use `list` to find relevant entries and `get ID` to
 - Use **New text** for a note, **Paste** for a clipboard capture, or drop files onto the canvas. An image card can show a preview. **Open attachment** hands the stored copy to the system app.
 - Create a space with **+** in the sidebar. Right-click a space to rename it or confirm deletion of the space and its captures.
 - Drag blocks to arrange them. Open **Info** with the block’s info icon to view the capture and add or edit annotations.
-- Drag the connector on a block’s right edge to another block. Add relationship text and save. The canvas routes a directional arrow between the blocks and shows the label on the line. Click the label to edit or remove it. You can also click the connector or choose **Link to block** from the block’s context menu, then click the target.
+- Drag the connector on a block’s right edge to another block. The link is saved at once and the label editor opens. Type how the blocks relate, or press **Esc** to leave it unlabelled. The canvas routes a directional arrow between the blocks and shows the label on the line. Click the label to edit or remove it. You can also click the connector or choose **Link to block** from the block’s context menu, then click the target.
+- A block’s **Info** lists its links. Click one to open the other block, or its label to edit it. **Link to…**, or **Ctrl+L** with the block open, picks a target on the same canvas by search.
+- Press **Ctrl+K**, or **/** on the canvas, to search every canvas. Search matches the start of words in block text, URLs, file names, annotations, and link labels. Use the arrow keys and **Enter** to open a result. An empty search lists the newest blocks.
 - Pan in any direction with a trackpad, the middle mouse button, or **Pan** and a left-button drag. Press **H** to toggle Pan. On a mouse wheel, hold Shift to pan horizontally. Hold Ctrl while scrolling to zoom at the pointer. Use **Fit** or **Home** to bring the board back into view. Each canvas remembers its zoom level.
 - Right-click a block or use its Info panel to **Delete block**. **Undo delete** restores the latest deleted block in that canvas, even after restarting.
 - Open **Timeline** to review captures, annotations, deletions, and restores by day. Click a row for a live block to see its source.
@@ -116,9 +113,33 @@ Install and sign in to the agent you want to use. Scrapdeck finds the executable
 - [Claude Code setup](https://code.claude.com/docs/en/setup)
 - [OpenCode installation](https://opencode.ai/docs/)
 
-Open a canvas and choose **Chat**, then select Codex, Claude Code, or OpenCode. Type into the terminal-style prompt. **Enter** sends, **Shift+Enter** adds a line, and **Esc** cancels a running request. Chat sends the question, recent turns, and the canvas snapshot shown in the header. The snapshot includes up to 32 blocks, recent annotations, and links between included blocks. It includes attachment names and types. Attachment bytes stay local. Choose **Copy prompt** to review or paste the exact context yourself.
+Open a canvas and choose **Chat**, then select Codex, Claude Code, or OpenCode. Type into the terminal-style prompt. **Enter** sends, **Shift+Enter** adds a line, and **Esc** cancels a running request. Chat sends the question, recent turns, and the canvas snapshot shown in the header. The snapshot includes up to 32 blocks, recent annotations, and links between included blocks. It includes attachment names and types. Choose **Copy prompt** to review or paste the exact context yourself.
 
-Scrapdeck launches the installed client from a temporary directory with provider-specific tool restrictions. The client owns authentication and makes the model request. **Cancel** stops the request. Click a cited block in an answer to reopen it on the canvas.
+When `scrapdeck-mcp` is installed, the agent also gets read-only Scrapdeck tools limited to the open canvas, so it can search blocks outside the snapshot, read their full text, and follow links. Clipboard history and other canvases stay out of reach. Small text attachments can be read through these tools. Other attachment bytes stay local.
+
+Scrapdeck launches the installed client from a temporary directory with provider-specific tool restrictions and no shell or file tools. The client owns authentication and makes the model request. **Cancel** stops the request. Click a cited block in an answer to reopen it on the canvas.
+
+## Use Scrapdeck from an agent
+
+`scrapdeck-mcp` is a Model Context Protocol server over stdio. Add it to your agent once:
+
+```sh
+claude mcp add scrapdeck -- scrapdeck-mcp
+codex mcp add scrapdeck -- scrapdeck-mcp
+```
+
+For OpenCode, add `"mcp": {"scrapdeck": {"type": "local", "command": ["scrapdeck-mcp"]}}` to its config.
+
+The agent can then search blocks, list and read canvases, open a block with its annotations and links, review a canvas timeline, add notes, annotate and link blocks, create canvases, and search or save clipboard history. A running desktop app shows its changes right away. Attached files are reported with their local path, and small text files are included inline.
+
+| Option | Effect |
+| --- | --- |
+| `--read-only` | Hide tools that change the library |
+| `--canvas ID` | Limit every tool to one canvas |
+| `--no-clipboard` | Hide clipboard history tools |
+| `--library DIR` | Use a library other than the default |
+
+The server treats block contents as user data and tells the agent so, but anything you capture reaches the agent when it reads that block. Use `--read-only` or `--canvas` for agents you trust less.
 
 ## Tray and menu bar
 
@@ -152,7 +173,7 @@ To start it with Sway, add `exec systemctl --user import-environment WAYLAND_DIS
 
 ## Local data
 
-The library uses the OS application data directory, typically `~/.local/share/scrapdeck` on Linux. Set `SCRAPDECK_DATA_DIR` to use a separate library. Captures and history are stored in SQLite, and attachments are copied into the library. The app runs without a provider or network account.
+The library uses the OS application data directory, typically `~/.local/share/scrapdeck` on Linux. Set `SCRAPDECK_DATA_DIR` to use a separate library. Captures and history are stored in SQLite with a full-text index that SQLite triggers keep current, and attachments are copied into the library. The desktop app and `scrapdeck-mcp` can use the same library at once. The app runs without a provider or network account.
 
 ## Development
 
@@ -164,7 +185,7 @@ cargo clippy --workspace --locked --all-targets -- -D warnings
 
 ## Status
 
-Linux/Sway is the first target. The build, storage tests, and focused X11 smoke tests cover core capture and editing flows. Native macOS and Windows, compositor-specific behavior, and large-canvas performance still need qualification. See [the PRD](PRD.md) for collections, search, and the remaining work.
+Linux/Sway is the first target. The build, storage, search, MCP, and headless UI tests cover core capture, search, linking, and editing flows. Native macOS and Windows, compositor-specific behavior, and large-canvas performance still need qualification. See [the PRD](PRD.md) for collections and the remaining work.
 
 ## License
 

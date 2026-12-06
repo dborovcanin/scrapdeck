@@ -30,6 +30,12 @@ jobs:
       - name: Build and stage the Linux install
         run: make install PREFIX=/usr DESTDIR="$RUNNER_TEMP/scrapdeck-stage"
 
+      - name: Check formatting and lints
+        run: |
+          rustup component add rustfmt clippy
+          cargo fmt --all --check
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+
       - name: Run tests
         run: cargo test --locked --workspace --release
 
