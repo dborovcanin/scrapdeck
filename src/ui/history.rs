@@ -1,50 +1,29 @@
-use super::{Capture, IconName, Panel, Workspace, button, clipboard_text, icon_button};
+use super::{Capture, IconName, Workspace, button, clipboard_text, icon_button};
 use chrono::{DateTime, Local, Utc};
 use gpui::prelude::*;
 use gpui::*;
 use gpui_component::{
-    ActiveTheme as _, IndexPath,
+    ActiveTheme as _,
     input::{Input, InputEvent, InputState},
-    searchable_list::SearchableListItem,
-    select::{Select, SelectState},
 };
 use scrapdeck_capture::{Command, Entry, Kind, Reply, exchange, request};
 use std::{collections::HashMap, sync::Arc, time::Duration};
-use uuid::Uuid;
-
-#[derive(Clone)]
-struct Destination {
-    id: Uuid,
-    name: SharedString,
-}
-
-impl SearchableListItem for Destination {
-    type Value = Uuid;
-
-    fn title(&self) -> SharedString {
-        self.name.clone()
-    }
-    fn value(&self) -> &Uuid {
-        &self.id
-    }
-}
 
 pub(super) struct HistoryView {
     pub(super) open: bool,
-    query: Entity<InputState>,
-    entries: Vec<Entry>,
+    pub(super) query: Entity<InputState>,
+    pub(super) entries: Vec<Entry>,
     selected: usize,
     /// Image thumbnails by entry ID. `None` marks one the service could not provide.
-    thumbnails: HashMap<i64, Option<Arc<Image>>>,
+    pub(super) thumbnails: HashMap<i64, Option<Arc<Image>>>,
     thumbnail_generation: u64,
-    destination: Entity<SelectState<Vec<Destination>>>,
-    next: Option<i64>,
-    recording: Option<bool>,
+    pub(super) next: Option<i64>,
+    pub(super) recording: Option<bool>,
     generation: u64,
-    busy: bool,
+    pub(super) busy: bool,
     changing: bool,
     clear_confirmation: bool,
-    message: Option<(bool, String)>,
+    pub(super) message: Option<(bool, String)>,
     scroll: ScrollHandle,
 }
 
@@ -53,7 +32,7 @@ impl HistoryView {
         let query =
             cx.new(|cx| InputState::new(window, cx).placeholder("Search clipboard history"));
         cx.subscribe_in(&query, window, |this, _, event, window, cx| {
-            if this.history.open && matches!(event, InputEvent::Change) {
+            if (this.history.open || this.clipboard_open) && matches!(event, InputEvent::Change) {
                 this.load_history(None, Duration::from_millis(180), window, cx);
             }
         })
@@ -65,8 +44,6 @@ impl HistoryView {
             selected: 0,
             thumbnails: HashMap::new(),
             thumbnail_generation: 0,
-            destination: cx
-                .new(|cx| SelectState::new(Vec::new(), None, window, cx).searchable(true)),
             next: None,
             recording: None,
             generation: 0,
@@ -81,21 +58,6 @@ impl HistoryView {
 
 impl Workspace {
     pub(super) fn open_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.history.open {
-            let destinations = self
-                .spaces
-                .iter()
-                .map(|space| Destination {
-                    id: space.id,
-                    name: space.name.clone().into(),
-                })
-                .collect();
-            let active = self.active;
-            self.history.destination.update(cx, |picker, cx| {
-                picker.set_items(destinations, window, cx);
-                picker.set_selected_index(Some(IndexPath::default().row(active)), window, cx);
-            });
-        }
         self.history.open = true;
         self.history.message = None;
         self.history
@@ -112,10 +74,13 @@ impl Workspace {
         self.history.thumbnail_generation += 1;
         self.history.clear_confirmation = false;
         self.focus.focus(window, cx);
+        if self.clipboard_open {
+            self.load_history(None, Duration::ZERO, window, cx);
+        }
         cx.notify();
     }
 
-    fn load_history(
+    pub(super) fn load_history(
         &mut self,
         before: Option<i64>,
         delay: Duration,
@@ -225,7 +190,7 @@ impl Workspace {
     }
 
     /// Starts the capture service in the background with this session's display.
-    fn start_capture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn start_capture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let result = start_capture_service();
         match result {
             Ok(()) => {
@@ -294,18 +259,16 @@ impl Workspace {
         cx.notify();
     }
 
-    fn save_history(&mut self, id: i64, window: &mut Window, cx: &mut Context<Self>) {
-        if self.history.changing {
-            return;
-        }
-        self.history.changing = true;
-        let space = self
-            .history
-            .destination
-            .read(cx)
-            .selected_value()
-            .copied()
-            .unwrap_or(self.space().id);
+    /// Adds a clipboard entry to the open canvas, at `dropped` in canvas coordinates or in
+    /// the next free slot.
+    pub(super) fn add_clip(
+        &mut self,
+        id: i64,
+        dropped: Option<Point<Pixels>>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let space = self.space().id;
         let task = cx.background_spawn(async move {
             match exchange(Command::Get { id }, &[])? {
                 (Reply::Text { text }, _) => Ok(clipboard_text(text)),
@@ -319,34 +282,18 @@ impl Workspace {
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |this, window, cx| {
-                this.history.changing = false;
+                let Some(index) = this.spaces.iter().position(|item| item.id == space) else {
+                    return;
+                };
                 match result {
                     Ok(entries) => {
-                        if let Some(index) = this.spaces.iter().position(|item| item.id == space) {
-                            if this.capture(index, Utc::now(), entries, None, window, cx) {
-                                if index != this.active && !this.chat.read(cx).is_running() {
-                                    this.switch(index, window, cx);
-                                }
-                                this.chat_open = false;
-                                this.timeline = None;
-                                this.timeline_generation += 1;
-                                this.set_panel(Panel::Closed, window, cx);
-                                this.close_history(window, cx);
-                            } else if let Some((_, message)) = &this.status {
-                                this.history.message = Some((true, message.clone()));
-                            }
-                        } else {
-                            this.history.message =
-                                Some((true, "The destination space was removed".into()));
-                        }
+                        this.capture(index, Utc::now(), entries, dropped, window, cx);
                     }
-                    Err(error) => this.history.message = Some((true, error.to_string())),
+                    Err(error) => this.report(true, format!("{error:#}"), cx),
                 }
-                cx.notify();
             });
         })
         .detach();
-        cx.notify();
     }
 
     pub(super) fn render_history(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -637,12 +584,6 @@ impl Workspace {
                                     })),
                             )
                             .child(
-                                icon_button(cx, "save-entry", IconName::Download, "Save", false)
-                                    .on_click(cx.listener(move |this, _, window, cx| {
-                                        this.save_history(id, window, cx)
-                                    })),
-                            )
-                            .child(
                                 icon_button(cx, "delete-entry", IconName::Trash, "Delete", false)
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.change_history(Command::Delete { id }, window, cx)
@@ -670,12 +611,7 @@ impl Workspace {
                     .flex()
                     .items_center()
                     .gap_3()
-                    .child("Save to")
-                    .child(
-                        Select::new(&history.destination)
-                            .w(px(230.))
-                            .accessibility_label("Canvas destination"),
-                    )
+                    .child("Open the Clipboard sidebar on a canvas to drag items onto it.")
                     .child(div().ml_auto().child("↑ ↓ Select · Enter Copy")),
             )
     }

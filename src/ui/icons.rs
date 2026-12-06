@@ -13,6 +13,7 @@ gpui_kit_assets::icon_assets!(
         CircleDot,
         Download,
         Hand,
+        Image,
         Clock,
         Timeline,
         Link,
