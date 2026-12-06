@@ -1,5 +1,5 @@
 use crate::{
-    agent::{Provider, Scope, run_provider},
+    agent::{Provider, Scope, Tools, run_provider},
     store::Space,
 };
 use gpui::prelude::*;
@@ -140,14 +140,20 @@ impl ChatPane {
             .selected_value()
             .copied()
             .unwrap_or(Provider::Codex);
-        let prompt = scope.prompt(&question, self.turns.iter().map(Turn::pair));
+        let tools = Tools::for_canvas(scope.id);
+        let prompt = scope.prompt(
+            &question,
+            self.turns.iter().map(Turn::pair),
+            tools.is_some(),
+        );
         let cancelled = Arc::new(AtomicBool::new(false));
         let cancel = cancelled.clone();
         let (sender, receiver) = async_channel::bounded(1);
         match std::thread::Builder::new()
             .name("scrapdeck-chat".into())
             .spawn(move || {
-                let _ = sender.send_blocking(run_provider(provider, &prompt, &cancel));
+                let answer = run_provider(provider, &prompt, tools.as_ref(), &cancel);
+                let _ = sender.send_blocking(answer);
             }) {
             Ok(_) => {}
             Err(error) => {
@@ -202,9 +208,11 @@ impl ChatPane {
         if question.trim().is_empty() || question.chars().count() > 4000 {
             self.status = Some((true, "Enter a question of 1 to 4,000 characters.".into()));
         } else {
-            cx.write_to_clipboard(ClipboardItem::new_string(
-                scope.prompt(question.trim(), self.turns.iter().map(Turn::pair)),
-            ));
+            cx.write_to_clipboard(ClipboardItem::new_string(scope.prompt(
+                question.trim(),
+                self.turns.iter().map(Turn::pair),
+                false,
+            )));
             self.status = Some((false, "Question and canvas context copied".into()));
         }
         cx.notify();

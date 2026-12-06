@@ -11,7 +11,8 @@ use tools::{Scope, Server};
 const PROTOCOL_VERSIONS: [&str; 4] = ["2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05"];
 const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 
-const USAGE: &str = "Usage: scrapdeck-mcp [--read-only] [--canvas ID] [--no-clipboard]
+const USAGE: &str =
+    "Usage: scrapdeck-mcp [--read-only] [--canvas ID] [--no-clipboard] [--library DIR]
 
 Serves Scrapdeck to MCP clients over stdio. For example:
   claude mcp add scrapdeck -- scrapdeck-mcp
@@ -20,6 +21,7 @@ Serves Scrapdeck to MCP clients over stdio. For example:
   --read-only     Hide tools that change the library
   --canvas ID     Limit every tool to one canvas
   --no-clipboard  Hide clipboard history tools
+  --library DIR   Use this library instead of SCRAPDECK_DATA_DIR or the default
 ";
 
 fn main() {
@@ -31,6 +33,7 @@ fn main() {
 
 fn run() -> Result<()> {
     let mut scope = Scope::default();
+    let mut root = None;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -40,6 +43,10 @@ fn run() -> Result<()> {
                 let id = args.next().context("--canvas needs a canvas ID")?;
                 scope.canvas = Some(id.parse().context("Invalid canvas ID")?);
             }
+            "--library" => {
+                let path = args.next().context("--library needs a directory")?;
+                root = Some(std::path::absolute(path)?);
+            }
             "-h" | "--help" => {
                 print!("{USAGE}");
                 return Ok(());
@@ -47,7 +54,10 @@ fn run() -> Result<()> {
             _ => bail!("Unknown argument {arg}. Run scrapdeck-mcp --help"),
         }
     }
-    let root = library::directory()?;
+    let root = match root {
+        Some(root) => root,
+        None => library::directory()?,
+    };
     let server = Server::new(Store::open(root)?, scope);
     let stdin = io::stdin().lock();
     let mut stdout = io::stdout().lock();
