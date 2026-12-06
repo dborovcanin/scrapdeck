@@ -4,11 +4,20 @@ use super::Workspace;
 use crate::store::Store;
 use anyhow::Result;
 use gpui::{AppContext as _, Context, Window};
+use std::{
+    cell::Cell,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
 type Job = Box<dyn FnOnce(&Store) -> Result<()> + Send>;
 
 pub(super) struct Writer {
     jobs: async_channel::Sender<Job>,
+    submitted: Cell<u64>,
+    completed: Arc<AtomicU64>,
 }
 
 impl Writer {
@@ -16,9 +25,13 @@ impl Writer {
     pub(super) fn new(store: Store, window: &mut Window, cx: &mut Context<Workspace>) -> Self {
         let (jobs, queue) = async_channel::unbounded::<Job>();
         let (failed, failures) = async_channel::unbounded::<String>();
+        let completed = Arc::new(AtomicU64::new(0));
+        let finished = completed.clone();
         cx.background_spawn(async move {
             while let Ok(job) = queue.recv().await {
-                if let Err(error) = job(&store) {
+                let result = job(&store);
+                finished.fetch_add(1, Ordering::Release);
+                if let Err(error) = result {
                     let _ = failed.send(format!("{error:#}")).await;
                 }
             }
@@ -33,10 +46,24 @@ impl Writer {
             }
         })
         .detach();
-        Self { jobs }
+        Self {
+            jobs,
+            submitted: Cell::default(),
+            completed,
+        }
     }
 
     pub(super) fn write(&self, job: impl FnOnce(&Store) -> Result<()> + Send + 'static) {
-        let _ = self.jobs.try_send(Box::new(job));
+        if self.jobs.try_send(Box::new(job)).is_ok() {
+            self.submitted.set(self.submitted.get() + 1);
+        }
+    }
+
+    pub(super) fn revision(&self) -> u64 {
+        self.submitted.get()
+    }
+
+    pub(super) fn is_pending(&self) -> bool {
+        self.completed.load(Ordering::Acquire) != self.revision()
     }
 }

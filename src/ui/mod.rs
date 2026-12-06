@@ -316,6 +316,8 @@ fn clamp_drag(
 pub struct Workspace {
     store: Store,
     writer: writer::Writer,
+    reload_revision: u64,
+    reloading: bool,
     zoom_save: u64,
     spaces: Vec<Space>,
     active: usize,
@@ -455,6 +457,8 @@ impl Workspace {
         .detach();
         Self {
             writer: writer::Writer::new(store.clone(), window, cx),
+            reload_revision: 0,
+            reloading: false,
             zoom_save: 0,
             favorites: store.favorites().unwrap_or_default(),
             store,
@@ -518,24 +522,78 @@ impl Workspace {
 
     /// Reads the library again after another process, such as an agent, changed it.
     pub fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.reload_revision += 1;
+        if self.reloading {
+            return;
+        }
+        self.reloading = true;
         let store = self.store.clone();
-        let task = cx.background_spawn(async move { Ok((store.load()?, store.favorites()?)) });
         cx.spawn_in(window, async move |this, cx| {
-            let result: anyhow::Result<_> = task.await;
-            let _ = this.update_in(cx, |this, window, cx| match result {
-                Ok((spaces, favorites)) if !spaces.is_empty() => {
-                    this.favorites = favorites;
-                    this.replace_spaces(spaces, window, cx)
+            loop {
+                let Ok(revision) = this.update(cx, |this, _| this.ready_reload_revision()) else {
+                    return;
+                };
+                let Some(revision) = revision else {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(20))
+                        .await;
+                    continue;
+                };
+                let store = store.clone();
+                let result: anyhow::Result<_> = cx
+                    .background_spawn(async move { Ok((store.load()?, store.favorites()?)) })
+                    .await;
+                let applied = this.update_in(cx, |this, window, cx| {
+                    if this.ready_reload_revision() != Some(revision) {
+                        return false;
+                    }
+                    this.reloading = false;
+                    match result {
+                        Ok((spaces, favorites)) if !spaces.is_empty() => {
+                            this.favorites = favorites;
+                            this.replace_spaces(spaces, window, cx);
+                        }
+                        Ok(_) => {}
+                        Err(error) => this.report(true, format!("{error:#}"), cx),
+                    }
+                    true
+                });
+                if applied.unwrap_or(true) {
+                    return;
                 }
-                Ok(_) => {}
-                Err(error) => this.report(true, format!("{error:#}"), cx),
-            });
+            }
         })
         .detach();
     }
 
-    fn replace_spaces(&mut self, spaces: Vec<Space>, window: &mut Window, cx: &mut Context<Self>) {
+    fn ready_reload_revision(&self) -> Option<(u64, u64)> {
+        (self.pending.is_empty()
+            && !self.saving_annotation
+            && !self.changing_deletion
+            && !self.creating
+            && !self.deleting_space
+            && !self.writer.is_pending())
+        .then(|| (self.reload_revision, self.writer.revision()))
+    }
+
+    fn replace_spaces(
+        &mut self,
+        mut spaces: Vec<Space>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let active = self.space().id;
+        // Zoom belongs to the open workspace and persists after its debounce.
+        let zooms: HashMap<_, _> = self
+            .spaces
+            .iter()
+            .map(|space| (space.id, space.zoom))
+            .collect();
+        for space in &mut spaces {
+            if let Some(&zoom) = zooms.get(&space.id) {
+                space.zoom = zoom;
+            }
+        }
         self.spaces = spaces;
         match self.spaces.iter().position(|space| space.id == active) {
             Some(index) => self.active = index,
@@ -730,6 +788,7 @@ impl Workspace {
                     return;
                 }
                 self.creating = true;
+                self.reload_revision += 1;
                 let store = self.store.clone();
                 let panel = self.panel;
                 let task = cx.background_spawn(async move {
@@ -785,6 +844,7 @@ impl Workspace {
                 let store = self.store.clone();
                 let editing = self.editing_annotation;
                 self.saving_annotation = true;
+                self.reload_revision += 1;
                 let task =
                     cx.background_spawn(
                         async move { store.save_annotation(space, id, editing, text) },
@@ -845,6 +905,7 @@ impl Workspace {
             return;
         }
         self.deleting_space = true;
+        self.reload_revision += 1;
         let store = self.store.clone();
         let task = cx.background_spawn(async move { store.delete_space(id) });
         cx.spawn_in(window, async move |this, cx| {
@@ -1098,6 +1159,7 @@ impl Workspace {
         let space_id = self.space().id;
         let store = self.store.clone();
         self.changing_deletion = true;
+        self.reload_revision += 1;
         let restoring = matches!(action, Deletion::Restore(_));
         let task = cx.background_spawn(async move {
             let mut changed = Vec::new();
@@ -1363,6 +1425,7 @@ impl Workspace {
             return false;
         }
         let space = self.spaces[index].id;
+        self.reload_revision += 1;
         let mut batch = Vec::with_capacity(entries.len());
         for (offset, entry) in entries.into_iter().enumerate() {
             let position = dropped
@@ -3562,6 +3625,34 @@ mod tests {
                         anyhow::ensure!(
                             store.timeline(space_id)?[0].description == "Why this mattered"
                         );
+                        let (release, blocked) = async_channel::bounded::<()>(1);
+                        window.update(cx, |view, window, cx| {
+                            view.writer.write(move |store| {
+                                blocked.recv_blocking()?;
+                                store.move_card(space_id, card.id, 431., 123.)
+                            });
+                            view.spaces[0].cards[0].x = 431.;
+                            view.reload(window, cx);
+                            view.reload(window, cx);
+                        })?;
+                        cx.background_executor()
+                            .timer(Duration::from_millis(30))
+                            .await;
+                        anyhow::ensure!(window.update(cx, |view, _, _| {
+                            view.reloading && view.spaces[0].cards[0].x == 431.
+                        })?);
+                        release.try_send(())?;
+                        for _ in 0..100 {
+                            if !window.update(cx, |view, _, _| view.reloading)? {
+                                break;
+                            }
+                            cx.background_executor()
+                                .timer(Duration::from_millis(10))
+                                .await;
+                        }
+                        anyhow::ensure!(window.update(cx, |view, _, _| {
+                            !view.reloading && view.spaces[0].cards[0].x == 431.
+                        })?);
                         anyhow::Ok(())
                     }
                     .await;
