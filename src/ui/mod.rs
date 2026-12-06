@@ -4,6 +4,7 @@ mod diagram;
 #[cfg(target_os = "linux")]
 mod history;
 mod search;
+mod writer;
 
 use crate::{
     store::{self, BlockLink, Card, Content, Event, MAX_ZOOM, MIN_ZOOM, Space, Store, Timestamp},
@@ -26,6 +27,7 @@ use std::{
     collections::HashMap,
     path::PathBuf,
     rc::Rc,
+    time::Duration,
 };
 use uuid::Uuid;
 
@@ -261,6 +263,8 @@ fn clamp_drag(
 
 pub struct Workspace {
     store: Store,
+    writer: writer::Writer,
+    zoom_save: u64,
     spaces: Vec<Space>,
     active: usize,
     panel: Panel,
@@ -349,6 +353,8 @@ impl Workspace {
             )
         });
         Self {
+            writer: writer::Writer::new(store.clone(), window, cx),
+            zoom_save: 0,
             store,
             spaces,
             active,
@@ -519,9 +525,8 @@ impl Workspace {
         self.timeline = None;
         self.timeline_generation += 1;
         self.set_panel(Panel::Closed, window, cx);
-        if let Err(error) = self.store.select(self.space().id) {
-            self.report(true, format!("{error:#}"), cx);
-        }
+        let id = self.space().id;
+        self.writer.write(move |store| store.select(id));
     }
 
     fn toggle_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -856,10 +861,10 @@ impl Workspace {
             target,
             label,
         };
-        if let Err(error) = self.store.save_link(self.space().id, &link) {
-            self.report(true, format!("{error:#}"), cx);
-            return;
-        }
+        let space = self.space().id;
+        let saved = link.clone();
+        self.writer
+            .write(move |store| store.save_link(space, &saved));
         let links = &mut self.spaces[self.active].links;
         if let Some(previous) = links
             .iter_mut()
@@ -880,10 +885,9 @@ impl Workspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Err(error) = self.store.remove_link(self.space().id, source, target) {
-            self.report(true, format!("{error:#}"), cx);
-            return;
-        }
+        let space = self.space().id;
+        self.writer
+            .write(move |store| store.remove_link(space, source, target));
         self.spaces[self.active]
             .links
             .retain(|link| link.source != source || link.target != target);
@@ -1047,28 +1051,41 @@ impl Workspace {
         let top_left = -self.view_offset(space.id) / space.zoom;
         let viewport_width = (f32::from(self.viewport.get().size.width) / space.zoom).max(460.);
         let columns = ((viewport_width - MARGIN) / (WIDTH + MARGIN)).max(1.) as usize;
-        let occupied: Vec<_> = space
-            .cards
-            .iter()
-            .map(|card| (card.x, card.y))
-            .chain(
-                self.pending
-                    .iter()
-                    .filter(|(owner, _, _)| *owner == space.id)
-                    .map(|(_, _, position)| (position.x.into(), position.y.into())),
-            )
-            .collect();
-        // Snap to the world grid so repeated captures stay aligned while panning.
+        // Buckets the size of one slot. A block can only overlap slots in neighbouring buckets.
         let step_x = WIDTH + MARGIN;
         let step_y = HEIGHT + MARGIN;
+        let bucket = |x: f32, y: f32| ((x / step_x).floor() as i64, (y / step_y).floor() as i64);
+        let mut occupied: HashMap<(i64, i64), Vec<(f32, f32)>> = HashMap::new();
+        let positions = space.cards.iter().map(|card| (card.x, card.y)).chain(
+            self.pending
+                .iter()
+                .filter(|(owner, _, _)| *owner == space.id)
+                .map(|(_, _, position)| (position.x.into(), position.y.into())),
+        );
+        let mut count = 0;
+        for (x, y) in positions {
+            occupied.entry(bucket(x, y)).or_default().push((x, y));
+            count += 1;
+        }
+        let free = |x: f32, y: f32| {
+            let (column, row) = bucket(x, y);
+            (-1..=1).all(|dx| {
+                (-1..=1).all(|dy| {
+                    occupied.get(&(column + dx, row + dy)).is_none_or(|blocks| {
+                        blocks.iter().all(|(other_x, other_y)| {
+                            (x - other_x).abs() >= WIDTH || (y - other_y).abs() >= HEIGHT
+                        })
+                    })
+                })
+            })
+        };
+        // Snap to the world grid so repeated captures stay aligned while panning.
         let start_x = (f32::from(top_left.x) / step_x).ceil() * step_x + MARGIN;
         let start_y = (f32::from(top_left.y) / step_y).ceil() * step_y + MARGIN;
-        for slot in 0..=occupied.len().saturating_mul(4) {
+        for slot in 0..=count * 4 {
             let x = start_x + step_x * (slot % columns) as f32;
             let y = start_y + step_y * (slot / columns) as f32;
-            if !occupied.iter().any(|(other_x, other_y)| {
-                (x - other_x).abs() < WIDTH && (y - other_y).abs() < HEIGHT
-            }) {
+            if free(x, y) {
                 return point(px(x), px(y));
             }
         }
@@ -1245,20 +1262,18 @@ impl Workspace {
         ));
         let x = f32::from(position.x);
         let y = f32::from(position.y);
-        match self.store.move_card(moving.space, moving.id, x, y) {
-            Ok(()) => {
-                if let Some(card) = self.spaces[self.active]
-                    .cards
-                    .iter_mut()
-                    .find(|card| card.id == moving.id)
-                {
-                    card.x = x;
-                    card.y = y;
-                }
-                cx.notify();
-            }
-            Err(error) => self.report(true, format!("{error:#}"), cx),
+        let (space, id) = (moving.space, moving.id);
+        self.writer
+            .write(move |store| store.move_card(space, id, x, y));
+        if let Some(card) = self.spaces[self.active]
+            .cards
+            .iter_mut()
+            .find(|card| card.id == id)
+        {
+            card.x = x;
+            card.y = y;
         }
+        cx.notify();
     }
 
     fn open(&mut self, id: Uuid, cx: &mut Context<Self>) {
@@ -1292,13 +1307,23 @@ impl Workspace {
         if zoom == space.zoom {
             return;
         }
-        if let Err(error) = self.store.set_zoom(space.id, zoom) {
-            self.report(true, format!("{error:#}"), cx);
-            return;
-        }
+        // Scroll gestures send many zoom steps. Save only the last one.
+        let (id, previous) = (space.id, space.zoom);
+        self.zoom_save += 1;
+        let generation = self.zoom_save;
+        let timer = cx.background_executor().timer(Duration::from_millis(400));
+        cx.spawn(async move |this, cx| {
+            timer.await;
+            let _ = this.update(cx, |this, _| {
+                if this.zoom_save == generation {
+                    this.writer.write(move |store| store.set_zoom(id, zoom));
+                }
+            });
+        })
+        .detach();
         let anchor = anchor - self.viewport.get().origin;
-        let offset = anchored_zoom(self.view_offset(space.id), anchor, space.zoom, zoom);
-        self.view_offsets.insert(space.id, offset);
+        let offset = anchored_zoom(self.view_offset(id), anchor, previous, zoom);
+        self.view_offsets.insert(id, offset);
         self.spaces[self.active].zoom = zoom;
         cx.notify();
     }
