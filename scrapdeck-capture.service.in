@@ -1,7 +1,10 @@
 [Unit]
 Description=Scrapdeck clipboard capture service
 PartOf=graphical-session.target
-After=graphical-session-pre.target
+After=graphical-session.target
+
+[Install]
+WantedBy=graphical-session.target
 
 [Service]
 Type=exec

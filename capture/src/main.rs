@@ -19,6 +19,6 @@ fn main() {
 
 #[cfg(not(target_os = "linux"))]
 fn main() {
-    eprintln!("Scrapdeck capture currently supports Linux Wayland.");
+    eprintln!("Scrapdeck capture currently supports Linux on Wayland or X11.");
     std::process::exit(1);
 }

@@ -215,6 +215,26 @@ impl Workspace {
         .detach();
     }
 
+    /// Starts the capture service in the background with this session's display.
+    fn start_capture(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let result = start_capture_service();
+        match result {
+            Ok(()) => {
+                self.history.message = Some((false, "Recording started".into()));
+                let timer = cx.background_executor().timer(Duration::from_millis(400));
+                cx.spawn_in(window, async move |this, cx| {
+                    timer.await;
+                    let _ = this.update_in(cx, |this, window, cx| {
+                        this.load_history(None, Duration::ZERO, window, cx)
+                    });
+                })
+                .detach();
+            }
+            Err(error) => self.history.message = Some((true, format!("{error:#}"))),
+        }
+        cx.notify();
+    }
+
     fn move_history_selection(&mut self, down: bool, window: &mut Window, cx: &mut Context<Self>) {
         let selected = self.history.selected;
         if down && selected + 1 >= self.history.entries.len() {
@@ -496,6 +516,7 @@ impl Workspace {
                     .flex_col()
                     .gap_2()
                     .when(history.entries.is_empty(), |list| {
+                        let stopped = !history.busy && history.recording.is_none();
                         list.child(
                             div()
                                 .py_4()
@@ -503,14 +524,24 @@ impl Workspace {
                                 .text_color(colors.muted_foreground)
                                 .child(if history.busy {
                                     "Loading history…"
-                                } else if history.recording.is_none() {
-                                    "Start scrapdeck-capture serve in your graphical session."
+                                } else if stopped {
+                                    "Clipboard recording is off. It runs in the background, \
+                                    even with this window closed."
                                 } else if history.query.read(cx).value().trim().is_empty() {
                                     "No saved clipboard items yet."
                                 } else {
                                     "No matching clipboard items."
                                 }),
                         )
+                        .when(stopped, |list| {
+                            list.child(div().child(
+                                button(cx, "start-capture", "Start recording", true).on_click(
+                                    cx.listener(|this, _, window, cx| {
+                                        this.start_capture(window, cx)
+                                    }),
+                                ),
+                            ))
+                        })
                     })
                     .children(history.entries.iter().enumerate().map(|(index, entry)| {
                         let id = entry.id;
@@ -629,4 +660,26 @@ impl Workspace {
                     .child(div().ml_auto().child("↑ ↓ Select · Enter Copy")),
             )
     }
+}
+
+fn start_capture_service() -> anyhow::Result<()> {
+    use anyhow::Context as _;
+    use std::os::unix::process::CommandExt as _;
+    const PROGRAM: &str = "scrapdeck-capture";
+    let program = std::env::current_exe()
+        .ok()
+        .and_then(|exe| Some(exe.parent()?.join(PROGRAM)))
+        .filter(|path| path.is_file())
+        .unwrap_or_else(|| PROGRAM.into());
+    let mut child = std::process::Command::new(program)
+        .arg("serve")
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        // Its own process group, so it keeps recording after the window closes.
+        .process_group(0)
+        .spawn()
+        .context("Could not start scrapdeck-capture. Install it with make install-capture")?;
+    std::thread::spawn(move || child.wait());
+    Ok(())
 }
