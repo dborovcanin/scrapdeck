@@ -6,7 +6,8 @@ use chrono::{Local, Utc};
 use gpui::prelude::*;
 use gpui::*;
 use gpui_component::{
-    ActiveTheme as _, IndexPath,
+    ActiveTheme as _, IndexPath, Sizable as _,
+    button::{Button, ButtonVariants as _},
     input::{Input, InputState, Textarea, TextareaState},
     menu::{ContextMenuExt, PopupMenuItem},
     select::{Select, SelectEvent, SelectState},
@@ -1022,6 +1023,21 @@ impl Workspace {
             .on_click(
                 cx.listener(move |this, _, window, cx| this.set_panel(Panel::Card(id), window, cx)),
             )
+            .child(
+                div().absolute().top(px(5.)).right(px(5.)).child(
+                    Button::new("block-info")
+                        .ghost()
+                        .small()
+                        .size(px(24.))
+                        .label("ⓘ")
+                        .accessibility_label("Block info")
+                        .tooltip("Block info")
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.set_panel(Panel::Card(id), window, cx);
+                        })),
+                ),
+            )
             .on_drag(
                 MoveCard {
                     id,
@@ -1586,6 +1602,7 @@ fn card_face(card: &Card, preview: Option<PathBuf>, selected: bool, cx: &App) ->
             div()
                 .flex()
                 .justify_between()
+                .pr(px(23.))
                 .text_xs()
                 .text_color(colors.muted_foreground)
                 .child(div().text_color(colors.primary).child(card.content.kind()))
