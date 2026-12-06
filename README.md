@@ -102,7 +102,7 @@ Scripts and local agents can use `list` to find relevant entries and `get ID` to
 - Use **New text** for a note, **Paste** for a clipboard capture, or drop files onto the canvas. An image card can show a preview. **Open attachment** hands the stored copy to the system app.
 - Create a space with **+** in the sidebar. Right-click a space to rename it or confirm deletion of the space and its captures.
 - Drag blocks to arrange them. Open **Info** with the block’s info icon to view the capture and add or edit annotations.
-- Right-click a block, choose **Link to block**, and select the target. Add relationship text and save. Click the link label to edit or remove it.
+- Drag the connector on a block’s right edge to another block. Add relationship text and save. The canvas routes a directional arrow between the blocks and shows the label on the line. Click the label to edit or remove it. You can also click the connector or choose **Link to block** from the block’s context menu, then click the target.
 - Pan in any direction with a trackpad, the middle mouse button, or **Pan** and a left-button drag. Press **H** to toggle Pan. On a mouse wheel, hold Shift to pan horizontally. Hold Ctrl while scrolling to zoom at the pointer. Use **Fit** or **Home** to bring the board back into view. Each canvas remembers its zoom level.
 - Right-click a block or use its Info panel to **Delete block**. **Undo delete** restores the latest deleted block in that canvas, even after restarting.
 - Open **Timeline** to review captures, annotations, deletions, and restores by day. Click a row for a live block to see its source.

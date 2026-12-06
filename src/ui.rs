@@ -1,3 +1,6 @@
+#[path = "diagram.rs"]
+mod diagram;
+
 #[cfg(target_os = "linux")]
 #[path = "history.rs"]
 mod history;
@@ -16,8 +19,14 @@ use gpui_component::{
     input::{Input, InputState, Textarea, TextareaState},
     menu::{ContextMenuExt, PopupMenuItem},
     select::{Select, SelectEvent, SelectState},
+    tooltip::Tooltip,
 };
-use std::{cell::Cell, collections::HashMap, path::PathBuf, rc::Rc};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    path::PathBuf,
+    rc::Rc,
+};
 use uuid::Uuid;
 
 const WIDTH: f32 = 214.;
@@ -88,6 +97,56 @@ struct MoveCard {
     offset: Cell<Point<Pixels>>,
 }
 
+struct ConnectBlock {
+    space: Uuid,
+    source: Uuid,
+}
+
+struct ConnectorPreview {
+    viewport: Rc<Cell<Bounds<Pixels>>>,
+    socket: Point<Pixels>,
+    cursor_offset: Point<Pixels>,
+}
+
+impl Render for ConnectorPreview {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let bounds = self.viewport.get();
+        let cursor = window.mouse_position();
+        let overlay = bounds.origin - (cursor - self.cursor_offset);
+        let start = self.socket - bounds.origin;
+        let end = point(
+            (cursor.x - bounds.origin.x).clamp(px(0.), bounds.size.width),
+            (cursor.y - bounds.origin.y).clamp(px(0.), bounds.size.height),
+        );
+        let bend = (start.x + end.x) / 2.;
+        let color = cx.theme().colors.primary;
+        div().relative().child(
+            div()
+                .absolute()
+                .left(overlay.x)
+                .top(overlay.y)
+                .w(bounds.size.width)
+                .h(bounds.size.height)
+                .overflow_hidden()
+                .child(
+                    canvas(
+                        |_, _, _| {},
+                        move |bounds, _, window, _| {
+                            let points = [start, point(bend, start.y), point(bend, end.y), end];
+                            let mut path = PathBuilder::stroke(px(1.5));
+                            append_connector(&mut path, &points, bounds.origin);
+                            if let Ok(path) = path.build() {
+                                window.paint_path(path, color);
+                            }
+                        },
+                    )
+                    .absolute()
+                    .size_full(),
+                ),
+        )
+    }
+}
+
 struct PanGesture {
     button: MouseButton,
     start: Point<Pixels>,
@@ -96,6 +155,7 @@ struct PanGesture {
 
 struct DragPreview {
     face: Option<(Card, Option<PathBuf>)>,
+    related: Vec<(Point<Pixels>, bool)>,
     selected: bool,
     viewport: Rc<Cell<Bounds<Pixels>>>,
     zoom: f32,
@@ -119,6 +179,20 @@ impl Render for DragPreview {
         let natural = window.mouse_position() - self.offset;
         let viewport = bounds.origin - (window.mouse_position() - self.cursor_offset);
         let position = clamp_drag(natural, bounds, card_size(self.zoom)) - bounds.origin;
+        let size = card_size(self.zoom);
+        let related: Vec<_> = self
+            .related
+            .iter()
+            .filter_map(|&(peer, outgoing)| {
+                let (source, target) = if outgoing {
+                    (position, peer)
+                } else {
+                    (peer, position)
+                };
+                diagram::simple_route(Bounds::new(source, size), Bounds::new(target, size))
+            })
+            .collect();
+        let color = cx.theme().colors.muted_foreground.opacity(0.82);
         div().relative().child(
             div()
                 .absolute()
@@ -127,6 +201,24 @@ impl Render for DragPreview {
                 .w(bounds.size.width)
                 .h(bounds.size.height)
                 .overflow_hidden()
+                .when(!related.is_empty(), |clip| {
+                    clip.child(
+                        canvas(
+                            |_, _, _| {},
+                            move |bounds, _, window, _| {
+                                let mut path = PathBuilder::stroke(px(1.4));
+                                for points in &related {
+                                    append_connector(&mut path, points, bounds.origin);
+                                }
+                                if let Ok(path) = path.build() {
+                                    window.paint_path(path, color);
+                                }
+                            },
+                        )
+                        .absolute()
+                        .size_full(),
+                    )
+                })
                 .when_some(self.face.as_ref(), |clip, (card, preview)| {
                     clip.child(
                         card_face(card, preview.clone(), self.selected, self.zoom, cx)
@@ -186,6 +278,7 @@ pub struct Workspace {
     annotation: Entity<TextareaState>,
     editing_annotation: Option<i64>,
     link_source: Option<Uuid>,
+    link_routes: RefCell<diagram::RouteCache>,
     link_text: Entity<TextareaState>,
     pending: Vec<(Uuid, Uuid, Point<Pixels>)>,
     saving_annotation: bool,
@@ -275,6 +368,7 @@ impl Workspace {
                 .new(|cx| TextareaState::new(window, cx).placeholder("Why did you save this?")),
             editing_annotation: None,
             link_source: None,
+            link_routes: RefCell::default(),
             link_text: cx.new(|cx| {
                 TextareaState::new(window, cx).placeholder("How are these blocks related?")
             }),
@@ -650,7 +744,7 @@ impl Workspace {
     fn start_link(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
         self.set_panel(Panel::Closed, window, cx);
         self.link_source = Some(id);
-        self.report(false, "Select another block to connect it", cx);
+        self.report(false, "Choose a target block · Esc to cancel", cx);
     }
 
     fn select_card(&mut self, id: Uuid, window: &mut Window, cx: &mut Context<Self>) {
@@ -662,6 +756,22 @@ impl Workspace {
             self.edit_link(source, id, window, cx);
         } else {
             self.set_panel(Panel::Card(id), window, cx);
+        }
+    }
+
+    fn connect_block(
+        &mut self,
+        link: &ConnectBlock,
+        target: Uuid,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.space().id == link.space
+            && link.source != target
+            && self.space().cards.iter().any(|card| card.id == link.source)
+        {
+            self.link_source = None;
+            self.edit_link(link.source, target, window, cx);
         }
     }
 
@@ -1406,6 +1516,16 @@ impl Workspace {
                 let position = offset + point(px(card.x * zoom), px(card.y * zoom));
                 in_view(position).then(|| self.tile(card, position, cx))
             }))
+            .when(
+                zoom >= 0.35 && !self.pan_mode && self.pan.is_none(),
+                |board| {
+                    board.children(space.cards.iter().filter_map(|card| {
+                        let position = offset + point(px(card.x * zoom), px(card.y * zoom));
+                        (in_view(position) && self.dragged_card.get() != Some(card.id))
+                            .then(|| self.connector_handle(card.id, position, zoom, cx))
+                    }))
+                },
+            )
             .child(labels)
             .children(waiting.filter_map(|(owner, id, position)| {
                 let position = offset + *position * zoom;
@@ -1449,66 +1569,84 @@ impl Workspace {
         if space.links.is_empty() {
             return (div(), overlay);
         }
-        let cards: HashMap<_, _> = space.cards.iter().map(|card| (card.id, card)).collect();
+        let mut cache = self.link_routes.borrow_mut();
         let colors = cx.theme().colors;
+        let zoom = space.zoom;
         let mut lines = Vec::new();
-        for link in &space.links {
-            let (Some(source), Some(target)) = (cards.get(&link.source), cards.get(&link.target))
-            else {
-                continue;
-            };
-            let Some((start, end, direction)) = link_line(source, target) else {
-                continue;
-            };
-            let (start, end) = (offset + start * space.zoom, offset + end * space.zoom);
-            let min = point(start.x.min(end.x) - px(10.), start.y.min(end.y) - px(10.));
-            let max = point(start.x.max(end.x) + px(10.), start.y.max(end.y) + px(10.));
-            if visible.size.width > px(0.)
-                && !Bounds::new(min, size(max.x - min.x, max.y - min.y)).intersects(&visible)
-            {
+        let moving = self.dragged_card.get().filter(|_| cx.has_active_drag());
+        for (link, route) in space.links.iter().zip(cache.get(space)) {
+            if moving.is_some_and(|id| id == link.source || id == link.target) {
                 continue;
             }
-            lines.push((start, end, direction));
-            let midpoint = point((start.x + end.x) / 2., (start.y + end.y) / 2.);
-            if space.zoom < 0.35 || (visible.size.width > px(0.) && !visible.contains(&midpoint)) {
+            let Some(route) = route else { continue };
+            let bounds = Bounds::new(
+                offset + route.bounds.origin * zoom,
+                size(
+                    route.bounds.size.width * zoom,
+                    route.bounds.size.height * zoom,
+                ),
+            );
+            if visible.size.width > px(0.) && !visible.intersects(&bounds) {
+                continue;
+            }
+            lines.push(
+                route
+                    .points
+                    .iter()
+                    .map(|point| offset + *point * zoom)
+                    .collect::<Vec<_>>(),
+            );
+            let at = offset + route.label * zoom;
+            if zoom < 0.35 || (visible.size.width > px(0.) && !visible.contains(&at)) {
                 continue;
             }
             let (source, target) = (link.source, link.target);
-            let label = if link.label.is_empty() {
+            let caption = if link.label.is_empty() {
                 "↗".to_owned()
             } else {
                 excerpt(&link.label, 28)
             };
+            let tooltip = if link.label.is_empty() {
+                "Add a relationship label".into()
+            } else {
+                link.label.clone()
+            };
             overlay = overlay.child(
-                Button::new(SharedString::from(format!("link-{source}-{target}")))
+                div()
                     .absolute()
-                    .left(midpoint.x - px(12.))
-                    .top(midpoint.y - px(13.))
-                    .small()
-                    .label(label)
-                    .tooltip("Edit block link")
-                    .accessibility_label("Edit block link")
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.edit_link(source, target, window, cx)
-                    })),
+                    .left(at.x - px(90.))
+                    .top(at.y - px(10.))
+                    .w(px(180.))
+                    .flex()
+                    .justify_center()
+                    .child(
+                        Button::new(SharedString::from(format!("link-{source}-{target}")))
+                            .small()
+                            .h(px(20.))
+                            .px_2()
+                            .text_xs()
+                            .bg(colors.background)
+                            .border_1()
+                            .border_color(colors.border)
+                            .label(caption)
+                            .tooltip(tooltip)
+                            .accessibility_label("Edit relationship")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.edit_link(source, target, window, cx)
+                            })),
+                    ),
             );
         }
         let connectors = div().absolute().size_full().child(
             canvas(
                 |_, _, _| {},
                 move |bounds, _, window, _| {
-                    let mut path = PathBuilder::stroke(px(1.5));
-                    for &(start, end, direction) in &lines {
-                        let normal = point(-direction.y, direction.x);
-                        let tail = end - direction * 9.;
-                        path.move_to(bounds.origin + start);
-                        path.line_to(bounds.origin + end);
-                        path.line_to(bounds.origin + tail + normal * 4.);
-                        path.move_to(bounds.origin + end);
-                        path.line_to(bounds.origin + tail - normal * 4.);
+                    let mut path = PathBuilder::stroke(px(1.4));
+                    for points in &lines {
+                        append_connector(&mut path, points, bounds.origin);
                     }
                     if let Ok(path) = path.build() {
-                        window.paint_path(path, colors.primary);
+                        window.paint_path(path, colors.muted_foreground.opacity(0.82));
                     }
                 },
             )
@@ -1516,6 +1654,60 @@ impl Workspace {
             .size_full(),
         );
         (connectors, overlay)
+    }
+
+    fn connector_handle(
+        &self,
+        id: Uuid,
+        position: Point<Pixels>,
+        zoom: f32,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let space = self.space().id;
+        let colors = cx.theme().colors;
+        let viewport = self.viewport.clone();
+        let center = position + point(px(WIDTH * zoom), px(HEIGHT * zoom / 2.));
+        div()
+            .id(SharedString::from(format!("connector-{id}")))
+            .absolute()
+            .top(center.y - px(8.))
+            .left(center.x - px(8.))
+            .size(px(16.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .occlude()
+            .cursor(CursorStyle::Crosshair)
+            .child(
+                div()
+                    .size(px(9.))
+                    .rounded_full()
+                    .bg(colors.background)
+                    .border_1()
+                    .border_color(colors.muted_foreground),
+            )
+            .hover(move |handle| handle.rounded_full().bg(colors.primary.opacity(0.35)))
+            .tooltip(|_, cx| {
+                cx.new(|_| Tooltip::new("Drag to another block to connect it"))
+                    .into()
+            })
+            .on_click(cx.listener(move |this, _, window, cx| {
+                cx.stop_propagation();
+                this.start_link(id, window, cx);
+            }))
+            .on_drop(cx.listener(move |this, link: &ConnectBlock, window, cx| {
+                this.connect_block(link, id, window, cx);
+            }))
+            .on_drag(
+                ConnectBlock { space, source: id },
+                move |_, cursor_offset, _, cx| {
+                    cx.new(|_| ConnectorPreview {
+                        socket: viewport.get().origin + center,
+                        viewport: viewport.clone(),
+                        cursor_offset,
+                    })
+                },
+            )
     }
 
     fn tile(
@@ -1543,6 +1735,18 @@ impl Workspace {
             })
             .cursor_pointer()
             .hover(move |style| style.border_color(colors.muted_foreground))
+            .drag_over::<ConnectBlock>(move |style, link, _, _| {
+                if link.space == space && link.source != id {
+                    style
+                        .border_color(colors.primary)
+                        .bg(colors.primary.opacity(0.18))
+                } else {
+                    style
+                }
+            })
+            .on_drop(cx.listener(move |this, link: &ConnectBlock, window, cx| {
+                this.connect_block(link, id, window, cx);
+            }))
             .on_click(cx.listener(move |this, _, window, cx| this.select_card(id, window, cx)))
             .on_mouse_down(
                 MouseButton::Left,
@@ -1580,7 +1784,7 @@ impl Workspace {
                     offset: Cell::default(),
                 },
                 move |moving, offset, _, cx| {
-                    let (face, grab) = workspace
+                    let (face, related, grab) = workspace
                         .update(cx, |workspace, _| {
                             let grab = workspace
                                 .card_grab
@@ -1593,13 +1797,37 @@ impl Workspace {
                                 .iter()
                                 .find(|card| card.id == id)
                                 .map(|card| (card.clone(), workspace.preview_path(card)));
-                            (face, grab)
+                            let offset = workspace.view_offset(space);
+                            let other_blocks = workspace.space().links.iter().filter_map(|link| {
+                                if link.source == id {
+                                    Some((link.target, true))
+                                } else if link.target == id {
+                                    Some((link.source, false))
+                                } else {
+                                    None
+                                }
+                            });
+                            let related = other_blocks
+                                .filter_map(|(peer, outgoing)| {
+                                    let peer = workspace
+                                        .space()
+                                        .cards
+                                        .iter()
+                                        .find(|card| card.id == peer)?;
+                                    Some((
+                                        offset + point(px(peer.x * zoom), px(peer.y * zoom)),
+                                        outgoing,
+                                    ))
+                                })
+                                .collect();
+                            (face, related, grab)
                         })
-                        .unwrap_or((None, offset));
+                        .unwrap_or((None, Vec::new(), offset));
                     moving.offset.set(grab);
                     source.set(Some(id));
                     cx.new(|_| DragPreview {
                         face,
+                        related,
                         selected,
                         viewport: viewport.clone(),
                         zoom,
@@ -1861,12 +2089,18 @@ impl Workspace {
                 }
             }
             Panel::Link(source, target) => {
-                for id in [source, target] {
+                for (role, id) in [("From", source), ("To", target)] {
                     if let Some(card) = self.space().cards.iter().find(|card| card.id == id) {
                         section = section.child(
                             div()
                                 .mb_2()
                                 .text_sm()
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(colors.muted_foreground)
+                                        .child(role),
+                                )
                                 .child(excerpt(card.content.label(), 80)),
                         );
                     }
@@ -2322,28 +2556,42 @@ impl Render for Workspace {
     }
 }
 
-fn link_line(
-    source: &Card,
-    target: &Card,
-) -> Option<(Point<Pixels>, Point<Pixels>, Point<Pixels>)> {
-    let half = point(px(WIDTH / 2.), px(HEIGHT / 2.));
-    let start = point(px(source.x), px(source.y)) + half;
-    let end = point(px(target.x), px(target.y)) + half;
-    let delta = end - start;
-    let dx = f32::from(delta.x);
-    let dy = f32::from(delta.y);
-    let length = dx.hypot(dy);
-    if length == 0. {
-        return None;
+fn append_connector(path: &mut PathBuilder, points: &[Point<Pixels>], origin: Point<Pixels>) {
+    let Some(first) = points.first() else { return };
+    path.move_to(origin + *first);
+    for points in points.windows(3) {
+        let (previous, corner, next) = (points[0], points[1], points[2]);
+        let before = corner - previous;
+        let after = next - corner;
+        let before_length = connector_length(before);
+        let after_length = connector_length(after);
+        let radius = (before_length / 2.).min(after_length / 2.).min(6.);
+        if radius > 0. {
+            path.line_to(origin + corner - before * (radius / before_length));
+            path.curve_to(
+                origin + corner + after * (radius / after_length),
+                origin + corner,
+            );
+        } else {
+            path.line_to(origin + corner);
+        }
     }
-    let ratio = ((WIDTH / 2.) / dx.abs())
-        .min((HEIGHT / 2.) / dy.abs())
-        .min(0.45);
-    Some((
-        start + delta * ratio,
-        end - delta * ratio,
-        point(px(dx / length), px(dy / length)),
-    ))
+    let end = *points.last().expect("connector has a first point");
+    path.line_to(origin + end);
+    if let Some(previous) = points.iter().rev().find(|point| **point != end) {
+        let final_segment = end - *previous;
+        let length = connector_length(final_segment);
+        let direction = final_segment / length;
+        let normal = point(-direction.y, direction.x);
+        let tail = end - direction * length.min(8.);
+        path.move_to(origin + tail + normal * 4.);
+        path.line_to(origin + end);
+        path.line_to(origin + tail - normal * 4.);
+    }
+}
+
+fn connector_length(delta: Point<Pixels>) -> f32 {
+    f32::from(delta.x).hypot(f32::from(delta.y))
 }
 
 fn card_size(zoom: f32) -> Size<Pixels> {
