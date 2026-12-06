@@ -333,7 +333,7 @@ fn open_workspace(
         }),
         window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
             None,
-            size(px(1130.), px(740.)),
+            size(px(1356.), px(888.)),
             cx,
         ))),
         window_min_size: Some(size(px(675.), px(440.))),

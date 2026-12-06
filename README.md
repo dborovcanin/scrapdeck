@@ -223,8 +223,8 @@ enabled = true
 duration_ms = 140
 
 [picker]
-width = 900
-height = 540
+width = 1080
+height = 648
 border_width = 2
 border = "#88c0d0"       # defaults to the accent colour
 

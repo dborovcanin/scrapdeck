@@ -16,7 +16,7 @@
 //! [animation]
 //! duration_ms = 140
 //! [picker]
-//! width = 900
+//! width = 1080
 //! border_width = 2
 //! [clipboard]
 //! max_entries = 10000
@@ -111,8 +111,8 @@ pub struct Picker {
 impl Default for Picker {
     fn default() -> Self {
         Self {
-            width: 900.,
-            height: 540.,
+            width: 1080.,
+            height: 648.,
             border_width: 2.,
             border: None,
         }
