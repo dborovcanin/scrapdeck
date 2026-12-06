@@ -1314,12 +1314,29 @@ impl Workspace {
                     })
                 },
             )
-            .context_menu(move |menu, _, _| {
-                let workspace = link_workspace.clone();
+            .context_menu(move |menu, _, cx| {
+                let link = link_workspace.clone();
+                let delete = link_workspace.clone();
+                let can_delete = link_workspace.upgrade().is_some_and(|view| {
+                    let view = view.read(cx);
+                    !view.changing_deletion && !view.saving_annotation && !view.deleting_space
+                });
                 menu.item(
                     PopupMenuItem::new("Link to block").on_click(move |_, window, cx| {
-                        let _ = workspace.update(cx, |this, cx| this.start_link(id, window, cx));
+                        let _ = link.update(cx, |this, cx| this.start_link(id, window, cx));
                     }),
+                )
+                .item(
+                    PopupMenuItem::new("Delete block")
+                        .danger()
+                        .disabled(!can_delete)
+                        .on_click(move |_, window, cx| {
+                            let _ = delete.update(cx, |this, cx| {
+                                if this.space().id == space {
+                                    this.change_deletion(Deletion::Delete(id), window, cx);
+                                }
+                            });
+                        }),
                 )
             })
     }
